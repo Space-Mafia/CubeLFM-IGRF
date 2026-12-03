@@ -1,0 +1,85 @@
+--- a/event128/compiled/lfm_cube_evolution.f90
++++ b/event128/compiled/lfm_cube_evolution.f90
+@@ -392,7 +392,8 @@
+   call c%m%load(path,st);call demand(st==0,'input meridian')
+   call refinement_resample_meridian(c%m)
+   if(c%rank==0) write(*,*) 'INIT_MAP_LOAD_PASS'
+-  call demand(c%m%ni==128.and.nang==48.and.c%ranks==192,'private refined128 case requires128x48x48 /192 MPI')
++  call demand(c%m%ni==128.and.nang==48.and.any(c%ranks==[96,192]), &
++   'private refined128 case requires128x48x48 with 96 or192 MPI ranks')
+   call demand(cube_boris_c_km_s>0.and.ieee_is_finite(cube_boris_c_km_s),'positive compiled Boris speed')
+   decomposition=[2,1,1]
+   if(present(mpi_dims)) decomposition=mpi_dims
+@@ -428,7 +429,8 @@
+    call c%face_route%init(c%layout,ng,MPI_COMM_WORLD,1)
+   endif
+   call get_environment_variable('CUBE_EARTH128_PLANE_PACK',trace,status=st)
+-  c%pack_earth128_planes=st==0.and.trim(trace)=='1'.and.all(n==[16,24,24]).and.c%sweep_cache_enabled.and.c%mode>=2
++  c%pack_earth128_planes=st==0.and.trim(trace)=='1'.and.any(n(1)==[16,32]).and.all(n(2:3)==24) &
++   .and.c%sweep_cache_enabled.and.c%mode>=2
+   if(c%pack_earth128_planes.and.c%rank==0)write(*,*)'EARTH128_PACK_PLANES enabled'
+   call get_environment_variable('CUBE_EARTH128_REFERENCE_SCATTER',trace,status=st)
+   c%fast_reference_scatter=st==0.and.trim(trace)=='1'.and.c%sweep_cache_enabled
+--- a/event128/run_clean.py
++++ b/event128/run_clean.py
+@@ -30,8 +30,8 @@
+         fingerprint.update(hashlib.sha256(path.read_bytes()).digest())
+     args.directory.mkdir(parents=True)
+     mpi = shlex.split(os.environ.get('CUBELFM_MPI_LAUNCH', 'mpirun --bind-to core'))
+-    cmd = [*mpi,'-np','192',str(exe),str(mesh),'frame','48','3',str(args.seconds),
+-           '10000000','120','-',fingerprint.hexdigest(),'3600',str(ion),'-','8','2','2',str(wind)]
++    cmd = [*mpi,'-np','96',str(exe),str(mesh),'frame','48','3',str(args.seconds),
++           '10000000','120','-',fingerprint.hexdigest(),'3600',str(ion),'-','4','2','2',str(wind)]
+     env = dict(os.environ, CUBE_SWEEP_CACHE='1', CUBELFM_OUTPUT_FORMAT='compact',
+                CUBELFM_IO_PYTHON=sys.executable, CUBELFM_IO_TOOL=str(HERE/'runtime/compact_io.py'),
+                OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', MKL_THREADING_LAYER='GNU')
+@@ -40,7 +40,7 @@
+     elapsed = time.monotonic()-start
+     (args.directory/'process.json').write_text(json.dumps(
+         dict(exit=result.returncode,seconds=args.seconds,full_process_wall_s=elapsed,
+-             mpi_ranks=192,fingerprint=fingerprint.hexdigest()),indent=2)+'\n')
++             mpi_ranks=96,fingerprint=fingerprint.hexdigest()),indent=2)+'\n')
+     result.check_returncode()
+ 
+ 
+--- a/event128/check_smoke.py
++++ b/event128/check_smoke.py
+@@ -21,12 +21,12 @@
+     if len(mi)<3:
+         raise ValueError('Expected at least one natural MI update after initialization')
+     with h5py.File(directory/f'frame-{step:07d}.h5') as frame:
+-        if frame.attrs['time_s'] != time_s or frame.attrs['ranks'] != 192:
++        if frame.attrs['time_s'] != time_s or frame.attrs['ranks'] != 96:
+             raise ValueError('Incorrect frame time or MPI size')
+-        for rank in range(192):
++        for rank in range(96):
+             tile = frame[str(rank)]
+             state = tile['primitive'][:]
+-            if state.shape!=(8,24,24,16) or not np.isfinite(state).all() or state[0].min()<=0 or state[4].min()<=0:
++            if state.shape!=(8,24,24,32) or not np.isfinite(state).all() or state[0].min()<=0 or state[4].min()<=0:
+                 raise ValueError(f'Invalid MHD fields on rank {rank}')
+             if not np.isfinite(tile['ct_flux'][:]).all():
+                 raise ValueError(f'Invalid CT flux on rank {rank}')
+@@ -42,7 +42,7 @@
+     with h5py.File(directory/f'frame-step{step:07d}.h5') as cp:
+         if cp.attrs['format']!='CubeLFM-checkpoint-1' or 'manifest' not in cp:
+             raise ValueError('Missing compact checkpoint manifest')
+-    return dict(physical_s=time_s,steps=step,final_dt_s=dt,mpi_ranks=192,mi_rows=len(mi)-1,
++    return dict(physical_s=time_s,steps=step,final_dt_s=dt,mpi_ranks=96,mi_rows=len(mi)-1,
+                 held_s=held,global_residual=residual,full_process_wall_s=process['full_process_wall_s'])
+ 
+ 
+--- a/source/plane_packing/plane_packing.c
++++ b/source/plane_packing/plane_packing.c
+@@ -1,9 +1,9 @@
+ /* Storage permutation and original subtraction/projection expressions.
+  * Source fields are SoA; output plane's first axis is contiguous. All
+  * original finite/positive guards execute before these private routines.
+- * The supported four-guard layouts are 16x12x12 and 16x24x24. */
++ * The supported four-guard layouts are 16x12x12, 16x24x24, and 32x24x24. */
+ #include <stddef.h>
+-static int metadata(const int n[3],int g,int d,int kk,int fixed_axis){return n&&n[0]==16&&(n[1]==12||n[1]==24)&&n[2]==n[1]&&g==4&&d>=1&&d<=3&&fixed_axis>=0&&fixed_axis<3&&kk>=1&&kk<=n[fixed_axis];}
++static int metadata(const int n[3],int g,int d,int kk,int fixed_axis){return n&&((n[0]==16&&(n[1]==12||n[1]==24))||(n[0]==32&&n[1]==24))&&n[2]==n[1]&&g==4&&d>=1&&d<=3&&fixed_axis>=0&&fixed_axis<3&&kk>=1&&kk<=n[fixed_axis];}
+ int cube_yy_pack_hydro_plane(const int n[3],int g,int direction,int kk,
+  const double *restrict q,const double *restrict p,const double *restrict shift,
+  double *restrict qb,double *restrict qp){

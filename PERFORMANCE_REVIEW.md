@@ -45,6 +45,811 @@ The archived 128-grid event advanced 12 hours of model time in 24.37 hours of wa
 
 [Archived event](event128/README.md) · [Case settings](event128/CASE.json) · [Clean-build status](event128/CLEAN_BUILD.md)
 
+### Earth128 Sugon baseline
+
+The fresh benchmark uses the six-panel 128 × 48 × 48 event, global
+PARDISO coupling, and 192 physical cores with one MPI rank per core. Each
+panel uses an 8 × 2 × 2 rank grid. The baseline is `cb1289fb`. The two
+baseline runs used different node pairs. Each candidate is compared with
+the baseline run on its own physical core pool.
+
+| Baseline run | Steps 100–1257 wall time | Full process |
+|---|---:|---:|
+| Job 29731194, nodes 72 and 213 | 193.24 s | 805.72 s |
+| Job 29731195, nodes 247 and 269 | 189.64 s | 822.76 s |
+
+Both runs advanced from 9.552914 to 120 model seconds in the timed
+window. All 1,258 numerical step records and 13 ionosphere records
+matched after excluding timer columns. On nodes 72 and 213, the
+rank-maximum warm counters were 45.77 s for the rotating reference,
+28.78 s for BFIELD sweeps, and 20.10 s for corotation. The phase
+counters overlap and can peak on different ranks.
+
+Job 29731194 also ran working-branch tip `90ef0d2` on the same
+192 physical core IDs. The two revisions built byte-identical Earth128
+executables. The tip used 192.42 s in the timed window versus 193.24 s
+for `cb1289fb`, a 1.004× ratio. Full process times were 805.74 and
+805.72 s. The numerical series and all 990 HDF5 datasets in the grid,
+frames, and checkpoint matched exactly.
+
+Job 29731195 combined four-owner rotation work with AVX2 face
+preparation. The same-pool timed window went from 189.64 to 171.22 s,
+a 1.108× speedup. Full process time went from 822.76 to 786.89 s.
+Both numerical series and all 990 HDF5 datasets matched exactly.
+The rank maxima for on-demand corotation and magnetic wall work fell
+from 19.87 and 11.06 s to 0.38 and 1.25 s. The new rotation worker
+phase reached 8.47 s, and the CFL phase rose from 3.44 to 10.37 s.
+The rotating-reference counter stayed near 46 s. These overlapping
+counters show why removing the serial boundary computation produced
+a smaller whole-model gain.
+
+Job 29731196 combined Taylor reference evaluation with the rotation
+and SIMD face changes. Over 10–120 model seconds on the same 192 cores,
+the baseline took 191.03 s and the candidate took 196.62 s, a 0.972×
+ratio. The rank-maximum audit counter including MPI waits grew from
+9.82 to 55.33 s. Guard, HYDRO and EMF counters fell. Ionosphere
+iterations, convergence, and trace-failure records matched. The largest
+peak-normalized differences were 6.27 × 10⁻⁸ in saved FP32 primitives,
+4.74 × 10⁻¹¹ in saved CT flux, and 4.01 × 10⁻¹⁰ in FP64 checkpoint
+state. The maximum global potential difference was 7.73 × 10⁻⁸ V.
+
+Job 29731739 tested a degree-five magnetic-wall flux series over all
+368,640 wall points on the 24 Earth128 inner tiles. It used the event
+geometry and compared with the prepared flux at 51 epochs. On one core,
+calibration took 2.14 s, direct evaluation took 9.01 s, and fitted
+evaluation took 0.056 s. The worst tile-normalized difference was
+3.63 × 10⁻¹⁵. The solver candidate uses local evaluation to bypass the
+wall exchange after the original startup checks.
+
+Job 29731772 replayed the Earth128 quadrature scatter for 16 × 24 × 24
+tiles. The single-pass kernel wrote the full quadrature, the pressure
+correction, and the directional sweep planes from the same input bank.
+All 582,561 output words matched. On one physical core, median
+component time fell from 0.904 to 0.179 s over 600 refreshes.
+
+Job 29731649 screened ordered AVX2 primitive interpolation and direct
+receive buffers over all 2,752,512 Earth128 halo target cells. The
+bounded and unbounded results matched the scalar route word for word.
+The rank-maximum samples overlapped. The captured donor counts show
+that assigning panels 0, 2, and 4 to one node and the remaining panels
+to the other reduces cross-node primitive payload from 57,987,072 to
+43,490,304 bytes per exchange, a 25% reduction. Job 29731811 tested the
+placement on the same 192 physical cores with alternating runs.
+Every placement trial matched the scalar numerical oracle and reused the
+same core IDs. The adjacent-panel placement increased median elapsed
+time from 1.037 to 1.101 s for the scalar route and from 0.988 to 1.053 s
+for the ordered route. The timing suite retains the default placement.
+
+Job 29738437 compares the default panels with a radial placement
+that groups tile indices 0, 1, 6, and 7 of every panel on one node
+and indices 2 through 5 on the other. The captured primitive routes
+put 28,053,504 bytes per exchange across nodes under this assignment,
+down from 57,987,072. Directed cross-node peer pairs fall from
+1,408 to 768 and the largest send volume per rank falls from
+475,904 to 292,224 bytes. The sums of archived rotating-reference
+rank times assigned to the two nodes differ by 7.1% of their mean.
+The replay alternated layouts on the same physical core IDs and
+matched the scalar oracle across all 2,752,512 targets. Median
+ordered-route elapsed time fell from 1.000 to 0.926 s.
+[Placement model](/public/home/binzheng/runs/cubelfm-earth128-radial-placement-miwrLu/placement-model.json)
+
+Job 29731833 replayed the three native geometry operators across all
+eight radial tile positions on the Earth128 mesh. Every CT flux,
+recovered field, CFL timestep, and CFL diagnostic word matched its
+original operator. Median same-core component times fell from
+3.370 to 0.878 s for direct CT, 5.516 to 4.027 s for cached field
+recovery, and 2.388 to 1.831 s for direct CFL.
+
+### Matched Earth128 optimization results
+
+Each row compares the same input files and 192 physical core IDs within
+one allocation. The exact compact-sweep pair uses steps 100–1257. The
+other rows use 10–120 model seconds so the timed interval stays fixed
+when floating-point changes shift intermediate step times.
+
+| Job | Cumulative changes | Baseline | Candidate | Speedup |
+|---|---|---:|---:|---:|
+| 29731204 | Distributed rotation, SIMD faces and compact sweeps | 193.38 s | 157.53 s | 1.228× |
+| 29731604 | Combined sweep, Taylor and fitted corotation changes | 184.42 s | 131.91 s | 1.398× |
+| 29731604 | Added plane packing and persistent staggered guards | 184.42 s | 125.98 s | 1.464× |
+| 29731793 | Added local magnetic-wall flux and single-pass reference scatter | 188.05 s | 121.61 s | 1.546× |
+| 29731881 | Added direct owner transfers, ordered halos, and native geometry changes | 192.71 s | 106.43 s | 1.811× |
+
+The compact-sweep pair matched all 990 HDF5 datasets and both
+numerical series exactly. The fastest candidate matched all discrete
+step and ionosphere records. Its peak-normalized differences reached
+4.52 × 10⁻⁸ in saved FP32 primitives, 4.74 × 10⁻¹¹ in CT flux and
+2.42 × 10⁻¹⁰ in FP64 checkpoint fields. The maximum global potential
+difference was 9.58 × 10⁻⁸ V. The final global residual was
+1.14030 × 10⁻⁴ for the baseline and 1.12337 × 10⁻⁴ for the candidate.
+
+For job 29731881 the full cold-start process took 816.56 s for the
+baseline and 711.62 s for the candidate. The candidate's warm rank-max
+counters reached 53.24 s for guards, 42.78 s for HYDRO and 17.43 s for
+EMF. These counters overlap. The 5× warm target on this pool is
+38.54 s, a further 67.88 s reduction from the best measured candidate.
+For the same 120-model-second run, a 5× end-to-end speedup requires
+163.31 s total. The candidate spent 43.80 s outside its setup and
+warm window. At the warm target and with that remainder held fixed,
+setup would need to fall from 561.39 s to about 80.97 s. Report the
+warm and end-to-end ratios separately. Measure a fresh startup for
+the cold-start ratio and report reusable startup cache timings with
+their capture cost.
+
+The per-rank counters from steps 100–1257 in job 29731881 show where
+the guard time remains. Summing base primitives, predictor primitives,
+face guards, rotating reference, and rotation-worker refresh on each
+rank before taking the maximum gives 80.97 s for the baseline and
+49.25 s for the candidate. Candidate radial tiles 1 and 2 spend a
+median 22.91–23.49 s in the rotating reference. Tiles 6 and 7 spend
+15.40–15.76 s in face guards. In a subtraction model that freezes all
+other measured counters, removing all predictor primitive time alone
+leaves 41.92 s as the maximum across ranks for these subphases.
+Removing both primitive counters leaves 31.90 s. Removing just the
+rotating reference leaves 34.98 s. These are guard-subphase budgets
+over the sampled steps. They include waits and do not predict the
+whole timestep. The 38.54 s warm goal requires HYDRO work to shrink
+along with the guard paths, so measure the combined halo changes
+and the HYDRO sweep and exchange profile separately.
+
+The archived fastest run spent 14.82 s between its final step
+timestamp and the final profile timestamp. That interval includes
+the endpoint frame and checkpoint writes. On one physical core,
+replay 29738281 reduced median checkpoint publication time from
+6.72 s with gzip level 4 to 6.21 s with level 1 over three runs per
+setting. All restored native checkpoint members matched by SHA-256.
+The file grew from 184,254,742 to 186,039,908 bytes (0.97%). The
+0.51 s saving is for checkpoint publication in the replay.
+[Replay results](/public/home/binzheng/runs/cubelfm-earth128-checkpoint-compression-A7YxjA/slurm-29738281.out)
+
+Replay 29740999 used libdeflate to write the same shuffled DEFLATE
+chunks and Fletcher32 checksums from the verified 96-core checkpoint.
+The standard HDF5 reader restored all eight native files byte for
+byte on every pass. Across three alternating passes per codec on one
+bound core, median publication time fell from 8.159 to 3.711 s.
+The output size fell from 184,100,042 to 183,795,409 bytes. Replay
+29741010 matched all 496 datasets in the initial grid and both saved
+frames, including partial chunks and the ionosphere data. Median
+publication time for those three files fell from 8.328 to 6.066 s.
+Job 29741075 uses the encoder in the full 96-core simulation and
+compares it with the original baseline on the same physical cores.
+It keeps the same output cadence, HDF5 filters, and checkpoint format.
+The completed pair used the same 96 bound physical cores on
+`node309`, with rank-for-rank matching CPU bindings. Both roles had
+the same four input hashes and reached 120 model seconds in 1,257
+steps on six 128 × 48 × 48 panels.
+
+| Job 29741075 | Baseline `cb1289fb` | Tuned candidate based on `90ef0d2` | Speedup |
+|---|---:|---:|---:|
+| Setup | 1,087.03 s | 86.22 s | 12.61× |
+| Warm, from 10 to 120 model seconds | 291.84 s | 157.27 s | 1.856× |
+| End to end, from launch to exit | 1,431.92 s | 274.45 s | **5.217×** |
+
+The 5× end-to-end threshold was 286.38 s, 11.94 s above the
+candidate time. All discrete step and ionosphere fields matched.
+Peak-normalized differences reached 4.52 × 10⁻⁸ in saved primitives,
+6.84 × 10⁻¹² in CT flux, and 2.64 × 10⁻¹⁰ in checkpoint fields. The
+largest global potential difference was 8.08 × 10⁻⁸ V. A separate-session
+audit against the archived baseline on the same cores gave 5.230×
+end to end and 1.848× warm.
+
+The recorded I/O time was 12.31 s in the faster-output run and
+17.47 s in the archived tuned run on `node309`. Their launch-to-exit
+times differed by 22.44 s, including a 14.78 s difference between
+the final profile record and process exit. The alternating replays
+isolate the cost of the codec.
+
+Against the previously verified candidate on the same core
+IDs, all compared numerical metrics were identical. Job 29741798
+compared the files with the same HYDRO-overlap executable using the
+original encoder. All 504 datasets and their attributes matched byte
+for byte after decoding, along with their filter and chunk settings.
+Restoration produced identical SHA-256 hashes for all eight native
+checkpoint files. Job 29741805 checks that a run resumed from the
+fast-encoded checkpoint produces the same continuation as the
+uninterrupted run on the same physical core IDs. Build job 29741801
+compiled the repository recipe. Its source comparison stopped on
+Python bytecode generated by the integrity job. The follow-up check
+excluded those files and verified byte-identical staged sources and
+encoder, plus the expected solver symbols.
+Build job 29741854 rebuilt both the baseline and the candidate
+from the repository recipes. Both staged source trees matched
+the timed builds byte for byte, as did the candidate encoder.
+[Checkpoint encoder replay](/public/home/binzheng/runs/cubelfm-earth128-checkpoint-deflate-kfB7Uc/result.json)
+[Matched benchmark comparison](/public/home/binzheng/runs/cubelfm-earth128-96-fast-output-wZsT7t/pair/comparison.json)
+[Separate-session audit](/public/home/binzheng/runs/cubelfm-earth128-96-fast-output-wZsT7t/archived-baseline-audit-R2OwIB/comparison.json)
+[Full-run output integrity](/public/home/binzheng/runs/cubelfm-earth128-fast-output-integrity-qwFWFN/result.json)
+[Recipe verification](/public/home/binzheng/runs/cubelfm-earth128-96-fast-output-recipe-UJmiOE/verification.txt)
+[Paired recipe build](/public/home/binzheng/runs/cubelfm-earth128-fast-pair-recipe-sPSXlb/slurm-29741854.out)
+
+Replay 29741259 widened libdeflate chunks to at most 256 KiB, with
+contiguous inner rows. All 496 datasets and their attributes matched.
+Median publication time for the initial grid and both frames fell
+from 5.894 to 4.919 s, and the combined size fell from 161,565,709
+to 152,835,011 bytes.
+[Chunk geometry replay](/public/home/binzheng/runs/cubelfm-earth128-frame-chunk-shape-Qe4qYq/slurm-29741259.out)
+
+Job 29737377 tests computing the CT face audit correction directly
+from the received shared faces. It removes the full flux-array copy
+and difference on ordinary steps while retaining the finite-value
+check and failure diagnostics. The pair checks the correction bit
+for bit against the original audit on sampled steps and compares
+the saved Earth128 outputs on the same 192 physical cores.
+
+Job 29733761 repeats the fastest pair in reverse run order through
+360 model seconds. The comparison verifies the physical core IDs and
+recorded 596.16 to 344.78 s warm (1.729×) and 1,210.80 to 967.68 s
+end to end (1.251×) on nodes `node383` and `node384`, with matching
+discrete step and ionosphere fields. For this repeat, the combined
+comparison, and the one-node pair, it also verifies each launch
+receipt against its executable and the shared case input hashes.
+If the step counts differ, it
+still compares the final frames and checkpoints at 360 model seconds
+and flags the step difference in the qualification result.
+
+### Retesting Earth64 optimizations on Earth128
+
+The 96-core Earth64 layout uses 16 × 12 × 12 cells per rank. The
+192-core Earth128 layout uses 16 × 24 × 24, so each rank processes
+four times as many interior cells. A change that removes a
+volume-sized temporary can save more memory traffic per rank.
+Different MPI exchange and wait times can also change how much of
+that saving reaches the whole timestep.
+
+The fused HYDRO flux-divergence and primitive update is an example.
+On Earth64 it reduced the isolated 800-update median from 93.77 ms
+to 29.11 ms. The full paired run took 34.93 s with the optimized
+control and 34.80 s with fusion, with exact numerical agreement.
+Replay 29736241 tests the same fused kernel on the 16 × 24 × 24
+and 32 × 24 × 24 Earth128 tiles with the production padded volumes.
+Both shapes matched all output words. Cache-resident kernel timing
+improved 5.11× on both shapes. With a separate 64 MiB memory pass
+between divergence and the primitive update, the gains fell to
+1.70× and 1.41×, saving 0.54 ms and 0.72 ms per update. The memory
+pass was outside the kernel timing. These are one-core replay
+figures. Job 29736933 measures the fused update against the tuned
+Earth128 control in the same executable on the same 192 physical
+cores. The candidate compares the update word for word on early
+and power-of-two steps and checks all saved outputs against the
+control.
+Job 29735188 measures divergence, native sweeps, and MPI exchanges
+individually on Earth128. Its report groups the counters by radial
+tile and sums phases within each rank before finding the slowest
+rank. Exchange timings include peer waits. These measurements help
+establish whether fusion targets a
+significant share of the timestep. Any timing test of fusion should
+use the same tuned control, Earth128 inputs, and physical core IDs
+within the pair.
+
+The fastest Earth128 run's guard profile records median cumulative
+primitive halo counters of 1.79 s for packing, 9.41 s for exchange,
+and 6.10 s for interpolation through step 1257. Exchange time
+includes waits for peers. Trial 29735223 tests keeping the two most
+recent base-time donor buffers and reconstructing the predictor at
+the receiver. This removes the predictor exchange on consecutive
+steps after the history is populated. Restart invalidates the cache.
+The trial compares reconstructed and communicated donor words at
+early and power-of-two steps, then compares the complete saved
+outputs on the same 192 physical core IDs.
+
+Restart job 29735387 runs the predictor-cache build continuously
+through 40 model seconds and restores from the first natural
+checkpoint crossing after 20 seconds. Both runs use the same
+Earth128 inputs, ten-second frame cadence, and 192 physical core
+IDs. The check requires all ranks to rebuild their donor history
+and compares the post-restart numerical series, frames, and final
+checkpoint word for word.
+
+Rank-level counters from the same run cover steps 100–1257
+(9.553–120 model seconds). The optimized rotating reference reached
+23.97 s on a tile starting at radial index 32. Its median was 23.49 s
+at radial index 16 and 9.29 s at index 96. The face-guard counter
+peaked at 19.52 s on an index-96 tile, with a 15.76 s median at that
+index. These counters include any waits within their respective
+phases. Trial 29735308 posts the current-state primitive halo before
+evaluating the rotating reference and completes it immediately
+afterward. It uses the same nonblocking MPI transfers and donor
+interpolation as the control. The pair checks for use on all 192 ranks,
+the same physical core IDs, and exact saved numerical outputs.
+
+An ideal redistribution model for these counters averages the measured
+rotating-reference time across the 48 ranks on each physical socket.
+With fixed work and zero transfer cost, the highest socket average is
+18.42 s, compared with the observed rank maximum of 23.97 s. Reaching
+these averages would move work equivalent to about 23 full rank
+workloads between ranks on the same socket, summed over all four
+sockets. This estimates a phase limit.
+The warm timing benefit also depends on communication and on whether
+the reference work is already hidden by halo exchange.
+
+The combined trial, 29735410, overlaps the current-state exchange
+with reference evaluation and later reconstructs predictor donors
+from the completed exchange. The implementation waits for MPI
+before rotating the receive buffers into donor history. The matched
+pair starts after both individual trials pass their numerical checks
+and measures the combined change against the tuned control.
+
+Trial 29735337 ports Earth64's mixed-precision Taylor storage to
+Earth128. It stores powers four through six as FP32, converts them
+back to FP64 for evaluation, and keeps the lower four powers in FP64.
+The same binary runs the FP64 control and mixed-storage candidate
+on identical Earth128 inputs and physical core IDs. The solver checks
+the rotating reference against the harmonic sum at sampled steps.
+The comparison reports numerical differences in saved states, CT
+flux, and ionosphere results, and checks discrete records for equality.
+
+The Earth128 timestep calls directional HYDRO with a zero timestep
+argument and uses the face fluxes to compute divergence after ownership
+reconciliation. It discards the directional accumulator. Fixture
+29735363 skipped the two accumulator loops after the face fluxes
+were computed. All 1,056,768 flux and accumulator words matched for
+each timestep setting, across all three plane shapes. On the same
+physical core on node71, zero-timestep medians were 0.800→0.803 s
+for 16 × 24, 0.740→0.761 s for 24 × 16, and 1.246→1.224 s for
+24 × 24. The inconsistent timing gains keep this change out of the
+full Earth128 candidate.
+
+Trial 29735766 overlaps both rounds of the HYDRO face-flux exchange
+with BFIELD. It sends local fluxes before the BFIELD sweeps, posts
+the reconciled replies after the first direction, and installs them
+before the primitive update. The candidate checks the whole flux
+volume against the blocking route on the first step. The matched
+pair uses identical Earth128 inputs and 192 physical core IDs and
+compares saved outputs exactly.
+
+One-node replay 29735806 used the full Earth128 grid, a 4 × 1 × 1
+rank grid per panel and 24 distinct physical cores. It interleaved
+a global reduction and an edge exchange with the two flux-message
+rounds on separate communicators. All 182,552,832 flux words,
+22,819,104 edge words, and the reduction results matched the
+blocking order exactly.
+
+### Earth128 cold-start harmonic evaluation
+
+Reference initialization evaluates the planetary field and vector
+potential at 21 rotation phases. Build and fixture job 29735271
+tests computing the fixed Legendre recurrence coefficients once
+per configuration and each longitude's sine and cosine once per
+harmonic order and field evaluation. The candidate keeps the
+original summation order and uses the same taper and coefficients.
+The fixture matched all 96,768 field and potential words for both
+taper and field options over all 21 phases. For the uncut full field,
+the median of four alternating-order samples on one bound core
+fell from 0.312611 to 0.160104 s, or 1.953× for this operation.
+Job 29735272 measures setup, warm elapsed time and full process
+time with the same Earth128 inputs and physical core IDs.
+
+Fixture 29735456 shared the spatial terms of the harmonic evaluation
+across all 21 epochs for a point and matched all 96,768 words in both
+the scalar and batch modes. Reusing radial powers, Legendre values,
+and Cartesian projection terms reduced the median on one bound core
+from 0.151711 to 0.072349 s compared with the candidate from job
+29735271. Job 29735494 tests this in startup quadrature for uncut
+induction edges. Both launches use the same executable, inputs, and
+192 physical core IDs. The batch checks its edge-integral words
+against the scalar calculation on each rank with eligible edges.
+
+Job 29735525 extends the epoch batch to tapered edge quadrature.
+It preserves the physical curl correction in the taper region and
+compares the batched line integral and all three field components
+with scalar GINT at all 21 epochs on each rank. Its matched pair
+keeps the uncut-edge batch enabled in both launches to measure
+the incremental startup and memory effects of the tapered batch.
+
+Job 29735555 applies epoch batching to the 144-point startup face
+quadrature and pressure correction. The two paths retain their
+original coordinate arithmetic and reuse a field evaluation only
+when the resulting point coordinates match bit for bit. On a
+12-face-per-rank sample from the archived grid, 320,879 of 331,776
+quadrature points matched this way. Each rank checks one face against
+scalar quadrature at all 21 epochs. Both launches keep the edge
+batches enabled and use the same Earth128 inputs and physical core IDs.
+One-core replay 29735618 used 288 archived faces from all six panels
+and eight radial tile positions. All 66,528 output words matched the
+original scalar G2INT and pressure correction. Across four alternating
+orders on the same core, median quadrature time fell from 3.936876 s
+to 0.607203 s, a 6.484× speedup for the replayed operation.
+
+Job 29735639 compares the tuned build with all three startup batches
+enabled directly against `cb1289fb` in reverse run order. The pair
+uses identical Earth128 inputs and 192 physical core IDs and reports
+setup time, warm time, and total time through 120 model seconds.
+
+The archived mesh has 2,392,512 of 5,566,464 face instances whose
+vertex bounding boxes lie entirely outside the magnetic taper.
+The three innermost radial tile positions have no such faces, so
+skipping zero field work alone leaves the maximum at 28,992 faces per
+rank. Distributing the remaining work within each node would reduce
+the ideal maximum to about 16,914 faces per rank under a uniform
+per-face cost assumption. Returning the computed coefficients would
+move about 2.33 GB during setup across both nodes, with no cross-node
+transfers in that model. Replay 29735657 checks the zero shortcut
+against scalar and batched quadrature on the archived face sample.
+Skipping 127 of 288 test faces matched all 66,528 output words and
+reduced the one-core median from 0.556454 to 0.307042 s over six
+alternating-order passes. The shortcut needs load redistribution to
+reduce work on the innermost ranks.
+
+The node-local balance candidate sends active face geometry to worker
+ranks and returns the resulting coefficient blocks in the original
+owner order. It keeps ownership and subsequent reference evolution
+unchanged. Replay 29735698 checks that the control and redistributed
+paths match on archived faces, including ranks with no active faces.
+On eight physical cores, all 37,191 output words matched. The peak
+rank workload fell from 55 to 21 faces, and median rank-maximum time
+including transfers fell from 0.121827 to 0.046639 s.
+Earth128 pair 29735705 waits for that replay and the local face-batch
+comparison, then measures setup and verifies saved outputs on the same
+192 physical core IDs.
+
+### Combined startup and timestep comparison
+
+Job 29736213 compares the experimental combined build directly with
+`cb1289fb`. The candidate includes node-local startup face balance,
+primitive halo overlap, predictor donor reuse, and HYDRO flux overlap
+with BFIELD. The pair waits for the independent numerical comparisons
+and checks that every path runs on the intended ranks. It records warm
+and full process times through 120 model seconds with identical inputs
+and a matched 192-core physical pool.
+
+### One-node Earth128 comparison
+
+Job 29735889 uses the same six 128 × 48 × 48 panels and event inputs
+on one node, with a 4 × 2 × 2 rank grid per panel. Both launches
+use the same 96 physical core IDs. A local baseline port allows
+the 96-rank layout and updates the rank-dependent launcher and
+output checks. The candidate includes the three startup batches and
+adds the 32 × 24 and 24 × 32 sweep bundles for the larger local
+tile. Fixture 29735890 checks the new sweep shapes against the
+original kernel. The 32 × 24 shape matched all 638,640 output words,
+and the 24 × 32 shape matched all 641,712. The one-node comparison
+has its own baseline timing.
+
+The baseline launch on `node315` recorded 96 distinct physical
+cores and reported the requested 32 × 24 × 24 local tile. Its first
+profile row records 1,096.46 s of setup, including 2.16 s of M-I
+setup. Joining each pair of archived 192-rank tiles along the radial
+axis reproduced the initial 96-rank output bit for bit across
+5,940,000 grid coordinates, 14,155,776 primitive words, and 5,940,000
+CT flux words. The duplicate radial interface coordinates and normal
+CT fluxes matched before joining. Slurm completed the matched pair
+on `node315` with the same 96 physical core IDs, identical case input
+hashes, and matching process receipts. Both runs reached 120 model
+seconds in 1,257 steps and matched all discrete step and ionosphere
+records. The initial and final frames, grid, and checkpoint passed
+structural comparison. Peak-normalized differences reached
+6.27 × 10⁻⁸ for saved primitives and 2.90 × 10⁻¹⁰ for checkpoint
+fields. The maximum potential difference was 7.73 × 10⁻⁸ V. The
+final global residual was 9.64521 × 10⁻⁵ for the baseline and
+1.17310 × 10⁻⁴ for the candidate.
+[One-node baseline profile](/public/home/binzheng/runs/cubelfm-earth128-one-node-PTJnrV/pair/baseline/frame-profile.csv)
+
+| Time on the same 96 physical cores | Baseline | Candidate | Speedup |
+|---|---:|---:|---:|
+| Setup | 1,096.46 s | 212.10 s | 5.170× |
+| Warm, from 10 to 120 model seconds | 290.67 s | 175.21 s | 1.659× |
+| End to end, from launch to exit | 1,446.55 s | 434.28 s | 3.331× |
+
+The setup reduction accounts for 884.36 of the 1,012.27 seconds saved
+end to end. The three startup batch paths ran, with tapered edge and
+face bit checks on all 96 ranks. The warmed candidate rank-max
+counters reached 86.75 s for guards, 63.35 s for HYDRO, and 27.14 s
+for EMF. On this pool, 5× requires 58.13 s warm and 289.31 s end to
+end. The candidate spent 46.97 s outside setup and the warm window.
+If the warm target is met and that remainder holds steady, setup
+must fall to 184.21 s or less to reach 5× end to end.
+[One-node comparison](/public/home/binzheng/runs/cubelfm-earth128-one-node-PTJnrV/pair/comparison.json)
+
+Follow-up pair 29738659 adds node-local face balancing and vector
+static face and edge quadrature to the verified 96-rank stack.
+It reuses the baseline executable and runs the candidate first,
+with both roles bound to the same physical cores. Build 29738658
+compiled and linked those changes on the tested 96-rank configuration.
+The pair checks numerical and status records through 120 model seconds and
+checks that all 96 ranks ran the face balance path.
+The candidate finished on `node250` in 370.56 s, with 141.31 s of
+setup and 175.34 s from 10 to 120 model seconds. All 96 ranks reported
+face balancing. The highest owned count was 57,408, while the worker
+counts were 32,729 or 32,730 on every rank. The longest balance timer,
+including transfers, was 65.03 s. The baseline finished setup in
+1,089.05 s. The completed pair on `node250` used identical physical
+core IDs and shared inputs. It measured 291.06 to 175.34 s warm
+(1.660×) and 1,434.00 to 370.56 s end to end (3.870×). Setup improved
+7.71×. All discrete step and ionosphere fields matched.
+An exact output comparison against the previously verified 96-rank
+candidate matched all 504 HDF5 datasets, 1,258 step rows, and 13
+ionosphere rows after excluding timers and the checkpoint fingerprint.
+
+Job 29738731 profiles the same 96-rank startup stack through one model
+second. It checks phase coverage on every rank and separates static
+quadrature, balanced rotating faces, edge quadrature, MPI recovery,
+coefficient transforms, and bank setup. The job completed with all
+96 ranks reporting. The longest setup rank took 135.72 s. Rotating
+reference reached 97.37 s, including 66.71 s for balanced face work.
+Tapered edge work reached 15.14 s and uncut edge work 9.29 s.
+The static quadrature phase reached 16.64 s and ionosphere setup
+18.00 s. These are phase maxima and may occur on different ranks.
+The first build stopped at the input manifest because its
+baseline-source link was missing. Build 29738730 supplied the link
+and completed successfully.
+[96-rank startup phase report](/public/home/binzheng/runs/cubelfm-earth128-96-startup-profile-ZaghU6/startup-phases.json)
+
+The ionosphere sampler originally builds all 49,152 interpolation
+targets on rank zero. The distributed candidate assigns contiguous
+target ranges to ranks and gathers donor indices and weights in the
+original order. It also replaces the wall vertex's linear key search
+with direct indexing while preserving the first-seen vertex order
+and duplicate coordinate check. Replay 29739013 alternates the two
+paths on the same 12 physical cores. All 5,308,416 donor indices,
+1,327,104 weights, and 55,884 wall map and coordinate words matched.
+Across four alternating-order passes, median sampler time including
+the gather fell from 16.352 to 1.454 s. Median wall map setup fell
+from 0.126 to 0.017 s. Build 29738999 compiled and linked the change.
+Job 29739000 compares both paths using the same 96-core Earth128
+case and checks exact numerical outputs through 120 model seconds.
+[Ionosphere sampler replay](/public/home/binzheng/runs/cubelfm-earth128-mi-setup-replay-mnF46A/slurm-29739013.out)
+
+Over steps 100–1257 of the completed 96-core pair, the candidate's
+rotating reference reached 44.07 s on one rank. Its median at the
+innermost radial tile was 40.53 s. The median sum of the base and
+predictor primitive guard calls was 22.72 s across ranks. Job
+29738743 tests computing two adjacent Taylor epochs in one coefficient
+pass using the same executable and startup path. The cached result
+requires a matching step and exact model-time word. At the Taylor
+window boundaries the solver uses single-epoch evaluation. It swaps
+the cached arrays into the current calculation without copying their
+contents, checks sampled outputs against the single-epoch path, and
+checks both runs' saved numerical outputs for exact equality on the
+same 96 physical core IDs. Build 29738740 compiled and linked the
+pair path. A generated bank with an inactive block and a partial
+vector tail matched 96,712 words against the single-epoch path over
+627 pairs and two single epochs from the archived model-time series.
+
+Combined pair 29738778 adds predictor donor reuse and HYDRO/BFIELD
+exchange overlap to the paired-Taylor and startup stack. Both roles
+advance the same 96-rank Earth128 case on the same physical cores,
+with the original baseline port running second. The candidate checks
+blocking and overlapped flux words on every rank, exercises predictor
+donor reuse, and checks saved outputs and discrete records. Its
+baseline gives a direct end-to-end comparison for the 5× target.
+
+Pair 29739124 adds the face recurrence, distributed ionosphere setup,
+and packed-only HYDRO reference scatter to that combined candidate.
+Build 29739123 compiled and linked successfully.
+The candidate runs first and the original baseline port runs second
+with identical inputs and physical core IDs. It checks use of all
+new paths and compares saved outputs and discrete records through
+120 model seconds. A one-model-second smoke job, 29739152, exercises
+those paths together on the full 96-rank mesh and verifies its endpoint
+checkpoint. The smoke and full pair both completed.
+
+| Job 29739124 on the same 96 physical cores of `node309` | Baseline | Candidate | Speedup |
+|---|---:|---:|---:|
+| Setup | 1,091.92 s | 86.67 s | 12.60× |
+| Warm, from 10 to 120 model seconds | 290.57 s | 159.15 s | 1.826× |
+| End to end, from launch to exit | 1,435.40 s | 296.89 s | 4.835× |
+
+Both roles used identical input hashes and reached 120 model seconds
+in 1,257 steps with matching discrete step and ionosphere records.
+Peak-normalized differences reached 4.52 × 10⁻⁸ in saved primitives,
+6.84 × 10⁻¹² in CT flux, and 2.64 × 10⁻¹⁰ in checkpoint fields. The
+maximum global potential difference was 8.08 × 10⁻⁸ V. Final global
+residuals were 9.65 × 10⁻⁵ and 9.90 × 10⁻⁵. The 5× end-to-end target
+on this pool is 287.08 s, 9.81 s below the measured candidate time.
+[All-phases paired comparison](/public/home/binzheng/runs/cubelfm-earth128-96-all-phases-JtzASN/pair/comparison.json)
+
+Profile job 29739134 instruments the verified 96-rank startup stack
+and advances to 35 model seconds. It measures base-state exchange,
+primitive packing and seam work, normal field preparation, native
+HYDRO, scatter, flux exchange, and divergence. It checks coverage on
+all 96 ranks. All 367 step rows before the shortened endpoint step
+and all four ionosphere rows matched the archived candidate. From
+step 100 through the profile endpoint, the maximum rank sum for
+HYDRO was 14.23 s. Base exchange reached 6.62 s including peer waits,
+while the native kernel reached 2.87 s and flux exchange 1.70 s.
+[96-rank HYDRO profile](/public/home/binzheng/runs/cubelfm-earth128-96-hydro-profile-KwbTAb/hydro-phases.json)
+
+Replay 29739177 compares the production PSM2 transport with Open MPI's
+node-local shared-memory transport. It uses the full 96-rank Earth128
+halo geometry and alternates transports on the same cores with the
+same rank binding. Both matched the scalar halo oracle for all
+1,966,080 target cells. The ordered-route median fell from 1.375 to
+1.300 s across 144 exchanges. Job 29740752 uses the local transport
+in the full candidate and also starts the two-round HYDRO base
+exchange before CFL. It overlaps replies with rotating-reference
+evaluation and checks every reconciled donor word on the first step.
+The original baseline runs on the same physical cores and uses the
+same Earth128 inputs and timing window.
+The candidate on `node247` reached the endpoint in 1,257 steps and
+finished in 294.66 s. All 96 ranks passed the first-step base exchange
+word check. A comparison against the candidate from job 29739124
+matched all 504 saved HDF5 datasets, the 1,258 step rows, and the
+13 ionosphere rows after omitting timers and the checkpoint fingerprint.
+The matched pair completed with identical input hashes and the same
+96 physical core IDs on `node247`. Both roles took 1,257 steps and
+matched all discrete step and ionosphere fields. End-to-end wall time
+fell from 1,437.94 to 294.66 s (**4.880×**). From 10 to 120 model
+seconds, wall time fell from 292.04 to 157.28 s (**1.857×**).
+The 5× end-to-end target on that allocation is 287.59 s.
+[HYDRO base overlap comparison](/public/home/binzheng/runs/cubelfm-earth128-96-base-overlap-SofktI/pair/comparison.json)
+[Transport replay](/public/home/binzheng/runs/cubelfm-earth128-96-local-transport-Yo786r/comparison.json)
+
+The Sugon recipe supports the proven one-node layout via
+`--ranks 96 --startup-batches`. Recipe job 29738793 matched the
+staged launcher, endpoint verifier, plane packer, and dispatch source
+against job 29735889's source archive and linked all three sweep
+shapes. The recipe build also includes the optional balance path.
+[Recipe build receipt](/public/home/binzheng/runs/cubelfm-earth128-96-recipe-EAu8FS/workspace/receipt.json)
+
+Adding `--tuned-flow` to that recipe stages the candidate measured
+in job 29739124. Applying the four patches to the pinned source
+reproduces its source files byte for byte. Build job 29740781
+completed and verified the staged tree and linked symbols on Sugon.
+[Tuned-flow build instructions](event128/sugon/README.md#rebuild-the-4835-configuration)
+
+Replay 29738847 tested writing only the cached HYDRO sweep planes and
+reading the normal and pressure correction from the existing raw
+reference values. It matched 688,896 words on the 32 × 24 × 24 tile.
+Across three alternating-order samples of 600 updates on one bound
+core, the median fell from 0.945 to 0.215 s. The replay measures the
+scatter and checks the consumer values. This estimates about 1.4 s
+of local work over 1,157 advances at the sampled cost, before memory
+contention and MPI waits. The change remains in the replay.
+[Packed reference replay](/public/home/binzheng/runs/cubelfm-earth128-packed-reference-only-19zlLZ/slurm-29738847.out)
+
+Replay 29738859 removed the discarded vector-potential calculation
+at face quadrature points in the constant-weight regions of the taper.
+Every one of the 2,250,045 field words matched the original batch on
+35,715 points drawn from archived Earth128 faces over 21 epochs.
+Across six alternating-order passes on the same physical core, the
+median fell from 0.425 to 0.400 s. The taper transition still needs
+the potential for the curl correction. This change remains in the replay.
+[Field-only replay](/public/home/binzheng/runs/cubelfm-earth128-field-only-quadrature-VT4nEV/slurm-29738859.out)
+
+Replays 29738899 and 29738955 use a sine/cosine recurrence to form
+all longitude orders from the first. Peak-normalized field and
+potential differences reached 3.05 × 10⁻¹⁶ over 21 rotation epochs
+with both taper settings. The full face quadrature and pressure
+replay compared 66,528 values from archived faces. Peak-normalized
+differences reached 5.92 × 10⁻¹⁵ overall and 1.63 × 10⁻¹⁶ for the
+stored stress numerators. Median replay time fell from 0.556 to
+0.262 s on the same physical core. Job 29738969 applies the change
+only during balanced face work, compares it to the original
+trigonometric orders in the same executable, and uses matched inputs
+and the same 96 physical core IDs. It checks sampled face values and
+the full simulation outputs.
+[Face recurrence replay](/public/home/binzheng/runs/cubelfm-earth128-order-recurrence-faces-cFiuUH/slurm-29738955.out)
+
+Edge replay 29740788 extends the recurrence to line integrals and
+vector averages over 21 rotation epochs. It preserves the original
+tapered result at epoch zero word for word. Across six alternating
+passes on one core, median uncut time fell from 1.745 to 0.783 s
+and tapered time from 1.999 to 0.960 s. The largest peak-normalized
+difference across the 96,768 values checked per mode was
+2.64 × 10⁻¹⁶. The full run in pair 29740793 passed its tapered
+epoch-zero word check, then stopped at its per-edge integral
+check. Replay 29741450 reproduced the failure on 14 of 168 sampled
+edges, all tapered radial edges. Cancellation in the projected
+potential raised the largest per-edge relative integral difference
+to 8.38 × 10⁻⁷. The largest normalized field component difference
+was 3.16 × 10⁻¹⁶.
+[Edge recurrence replay](/public/home/binzheng/runs/cubelfm-earth128-order-recurrence-edges-AoOlxT/slurm-29740788.out)
+[Radial edge diagnosis](/public/home/binzheng/runs/cubelfm-earth128-first-edge-recurrence-11GIh1/slurm-29741450.out)
+
+Replay 29741756 checked 168 angular edge instances. Epoch zero
+matched word for word and the largest per-edge relative integral
+difference was 2.96 × 10⁻¹⁶. Pair 29741765 restricts recurrence to
+angular edges, uses the original calculation when the peak projected
+line integral is below 0.1% of the sum-of-magnitudes bound, and keeps
+the original calculation on radial edges. It also reuses the
+reference transform weights. The pair uses the existing edge
+tolerance, checks saved results, and matches physical core IDs and
+inputs against the original baseline.
+[Angular edge replay](/public/home/binzheng/runs/cubelfm-earth128-angular-edge-replay-hXDooD/slurm-29741756.out)
+
+The 96-rank follow-up combines the edge recurrence with the fused
+primitive update and direct CT face audit. The fused path skips the
+temporary divergence field in both blocking and overlapped HYDRO
+modes. The audit computes the correction from received faces and
+retains the original failure diagnostics. Build 29740949 completed.
+Smoke job 29740951 is on hold because this build includes the
+all-edge recurrence that failed in 29740793. Full pair 29740953
+depends on that smoke job.
+
+The replacement integrates the angular-only recurrence, fused
+primitive update, direct CT audit, HYDRO base overlap, local MPI
+transport, and the wider output chunks. Build 29741775 linked
+successfully. Smoke job 29741776 checks the startup and first
+steps on all 96 ranks, and full pair 29741783 depends on that
+smoke passing. The full job compares the same 120-model-second
+Earth128 case against the baseline on identical physical core IDs.
+[Combined job and verification](/public/home/binzheng/runs/cubelfm-earth128-96-combined-xS56fT/pair.sbatch)
+
+Startup profile 29738014 instruments the Earth128 candidate with
+all startup batches and node-local face balance enabled. It records
+geometry, MPI plan setup, initial static quadrature, rotating
+reference, initial state and sweep preparation, ionosphere setup,
+and rotation-worker setup on every rank. The rotating-reference
+timers break out face work, tapered and uncut edge work, exchange
+and recovery, transforms, and bank setup. The job compares the
+saved results with the verified tuned Earth128 archive.
+
+One-core replay 29738117 reduced static axisymmetric field preparation
+to order zero, which is the only order used in that field's summation.
+The scalar and batched implementations each matched 96,768 words across
+all 21 epochs, both field options, and both taper settings. For the
+axisymmetric tapered field, median scalar time fell from 0.087375 to
+0.075607 s across six runs on the same core. The measured effect is
+limited to the field evaluator.
+
+Replay 29738190 used one vector field call per integration point in
+the static face quadrature and pressure correction. It matched all
+3,168 output words across 288 archived Earth128 faces with the
+released startup field settings. Across six alternating-order
+samples on one core, the median fell from 1.623441 to 0.548142 s,
+a 2.96× speedup for the replayed work.
+Job 29738212 tests that change in the full solver against the
+balanced startup build. The comparison keeps all startup batches
+enabled in both launches, uses identical Earth128 inputs and 192
+physical core IDs, and checks exact saved outputs. It waits for
+the node-local face balance comparison to finish.
+
+Replay 29738238 used one vector callback per GINT point for the
+initial vector-potential and static magnetic edge integrals. All
+8,064 output words matched, including the signed line integral,
+across 1,152 edge instances from the archived Earth128 faces.
+Median one-core timing fell from 2.394894 to 0.815720 s over six
+alternating-order passes, a 2.94× replay speedup.
+Job 29738259 tests the vector edge integrals in the full solver
+against the vector static-face build. Both launches retain the
+same batched startup and use identical Earth128 inputs and 192
+physical core IDs. The pair checks exact saved outputs and reports
+the startup, warm, and full process timings.
+
+The rotating tapered-edge batch can skip edges whose entire segment
+lies outside the taper. Replay 29738322 preserved the sign of the
+zero line integral using the original projection order and matched
+all 96,768 output words over 21 epochs and 1,152 archived edge
+instances. It skipped 511 edges. Median single-core time across six
+alternating-order passes fell from 1.572 to 0.952 s.
+The full mesh scan found 2,532,712 eligible instances out of 5,836,800
+(43.4%). The maximum remains 30,400 active edges on the innermost
+ranks. With the observed rank placement and uniform per-edge work,
+node-local redistribution could bring that maximum to 17,607. A
+plan that transfers only the above-target excess would send about
+0.95 GB across both nodes combined, with traffic confined to each
+node. Applying the replay cost per active edge to that workload
+difference gives roughly two seconds of compute per slowest rank,
+before transfer costs. This estimate favors measuring the larger
+startup phases before extending the redistribution to edges.
+[Edge replay](/public/home/binzheng/runs/cubelfm-earth128-zero-edge-replay-NescY6/slurm-29738322.out)
+
+Replay 29738384 evaluates the harmonics once per epoch at edge
+quadrature points inside the taper transition. It derives the
+untapered field and both potential values from that evaluation,
+retaining the original taper and unit-conversion order. It matched
+all 96,768 batch output words. Median time for six alternating-order
+passes on the same core fell from 1.580 to 1.423 s (9.95%). The
+archive mesh places 11,257,668 of 70,041,600 edge quadrature points
+inside the transition. Rank counts range from zero to 314,976.
+At the sampled per-point saving, the largest local reduction is
+about 3.2 s before MPI waits. The change remains in the replay.
+[Shared harmonic replay](/public/home/binzheng/runs/cubelfm-earth128-single-taper-eval-lvYdfI/slurm-29738384.out)
+
+The startup reference transform repeats the same trigonometric work
+for every cell, edge, and face record. Replay 29738407 reused the
+sine and cosine weights for 21 epochs while preserving the original
+multiplication, division, and summation order. It matched 4,741,632
+coefficient words across the three- and eleven-channel banks,
+including signed-zero inputs, and matched a nine-epoch fallback case.
+Across six alternating-order passes on one physical core, the median
+fell from 0.983 to 0.109 s for the three-channel bank and from 1.141
+to 0.324 s for the eleven-channel bank. Scaling the measured cost
+per record to the startup arrays gives about 1.5 s of local compute
+saved on the 192-core layout or 2.7 s on the 96-core layout. The
+timing applies to the replay with generated inputs.
+[Reference transform replay](/public/home/binzheng/runs/cubelfm-earth128-reference-transform-ARhzmS/slurm-29738407.out)
+
 ## Existing Mac benchmarks: 24–25 November 2026
 
 The runs were found through Codex history and checked against the saved `benchmark.json` files in `/Users/shxi/cubelfm-mac-benchmark/`. A working native macOS build already exists. Reuse it; do not repeat the port or require the 192-rank test.
@@ -118,6 +923,15 @@ This experiment applies to the global-solver event path, not the native Earth64 
 ### Compiler checks and output
 
 Check the effective compiler flags for the units that use the most wall-clock time. Some profiles include Fortran bounds checks, signaling NaN initialization and floating-point traps. If a hot unit uses these options, measure their cost in a separate build and apply the numerical checks. If output dominates a test interval, measure frame writes and checkpoint writes separately. Do not change output cadence within a baseline and candidate pair.
+
+Earth128 trial 29735248 isolates the cost of Fortran `-fcheck` in
+the shaped HYDRO and BFIELD kernels, timestep evolution, native
+geometry, and MPI halo routines. It compares against the fastest
+verified tuned build with the same event inputs and 192 physical
+core IDs. Both builds retain floating-point traps, explicit
+solver checks, the original arithmetic flags, and the same output
+cadence. The pair checks numerical series and saved HDF5 values
+for exact agreement.
 
 [Compile profiles](event128/native/units.json)
 

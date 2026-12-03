@@ -1,0 +1,724 @@
+--- a/event128/compiled/lfm_cube_evolution.f90
++++ b/event128/compiled/lfm_cube_evolution.f90
+@@ -990,6 +990,221 @@
+   field=field/2
+   line=dot_product(half,potential)
+  end subroutine
++ subroutine induction_reference_edge_epochs(left,right,times,line,field,tapered)
++  use lfm_cube_yy_background,only:cube_yy_evaluate_cgs_epochs
++  use ct_physical_bg,only:tapered_background_epochs
++  real(real64),intent(in)::left(3),right(3),times(:)
++  logical,optional,intent(in)::tapered
++  real(real64),intent(out)::line(size(times)),field(3,size(times))
++  real(real64),parameter::nodes(6)=[0.1252334085_real64,0.3678314989_real64,0.5873179542_real64, &
++      0.7699026741_real64,0.9041172563_real64,0.9815606342_real64]
++  real(real64),parameter::weights(6)=[0.2491470458_real64,0.2334925365_real64,0.2031674267_real64, &
++      0.1600783285_real64,0.1069393259_real64,0.0471753363_real64]
++  real(real64)::mid(3),half(3),potential(3,size(times))
++  real(real64)::pa(3,size(times)),ma(3,size(times)),pb(3,size(times)),mb(3,size(times))
++  integer::m,t,st
++  logical::use_taper
++  real(real64)::edge(3)
++  mid=(left+right)/2;half=(right-left)/2
++  field=0;potential=0
++  use_taper=.false.
++  if(present(tapered))use_taper=tapered
++  edge=right-left
++  do m=1,6
++   if(use_taper)then
++    call tapered_background_epochs(mid+nodes(m)*half,times,pb,pa)
++    call tapered_background_epochs(mid-nodes(m)*half,times,mb,ma)
++   else
++    call cube_yy_evaluate_cgs_epochs(mid+nodes(m)*half,times,0,0,pb,pa,st)
++    call demand(st==0,'batched positive GINT abscissa')
++    call cube_yy_evaluate_cgs_epochs(mid-nodes(m)*half,times,0,0,mb,ma,st)
++    call demand(st==0,'batched negative GINT abscissa')
++   endif
++   field=field+weights(m)*(pb+mb)
++   potential=potential+weights(m)*(pa+ma)
++  enddo
++  field=field/2
++  if(use_taper)then
++   potential=.5_real64*potential
++   do t=1,size(times)
++    line(t)=edge(1)*potential(1,t)+edge(2)*potential(2,t)+edge(3)*potential(3,t)
++   enddo
++  else
++   do t=1,size(times)
++    line(t)=dot_product(half,potential(:,t))
++   enddo
++  endif
++ end subroutine
++ subroutine harmonic_face_epochs(v,face_area,face_area_vector,times,qf,correction)
++  use ct_physical_bg,only:tapered_background_epochs
++  real(real64),intent(in)::v(3,4),face_area,face_area_vector(3),times(:)
++  real(real64),intent(out)::qf(8,size(times)),correction(3,size(times))
++  real(real64),parameter::node(12)=[ &
++   .1252334085_real64,.3678314989_real64,.5873179542_real64, &
++   .7699026741_real64,.9041172563_real64,.9815606342_real64, &
++   -.1252334085_real64,-.3678314989_real64,-.5873179542_real64, &
++   -.7699026741_real64,-.9041172563_real64,-.9815606342_real64]
++  real(real64),parameter::wt(12)=[ &
++   .2491470458_real64,.2334925365_real64,.2031674267_real64, &
++   .1600783285_real64,.1069393259_real64,.0471753363_real64, &
++   .2491470458_real64,.2334925365_real64,.2031674267_real64, &
++   .1600783285_real64,.1069393259_real64,.0471753363_real64]
++  real(real64)::normal(3),de(3),dp(3),dep(3),point(3),da(3),b(3,size(times))
++  real(real64)::xn,yn,zn,bx,by,bz,bsq,bdotn,rnsq,rn,area,eta,psi,weight,pressure,pi4inv
++  real(real64)::ve(3),vp(3),pressure_dep(3),g2_point(3)
++  integer::i,j,t
++  normal=face_area_vector/norm2(face_area_vector)
++  de=v(:,2)-v(:,1);dp=v(:,4)-v(:,1);dep=v(:,3)+v(:,1)-v(:,4)-v(:,2)
++  pressure_dep=v(:,3)+v(:,1)-v(:,2)-v(:,4)
++  qf=0;correction=0;pi4inv=1/(4*acos(-1._real64))
++  do i=1,12
++   eta=.5_real64*(1+node(i))
++   do j=1,12
++    psi=.5_real64*(1+node(j))
++    ve=de+dep*psi;vp=dp+dep*eta
++    ! Retain G2INT's explicit Cartesian normal and scaling.
++    xn=1.e-10_real64*(ve(2)*vp(3)-ve(3)*vp(2))
++    yn=1.e-10_real64*(ve(3)*vp(1)-ve(1)*vp(3))
++    zn=1.e-10_real64*(ve(1)*vp(2)-vp(1)*ve(2))
++    rnsq=xn*xn+yn*yn+zn*zn;rn=sqrt(rnsq)
++    area=2.5e9_real64*rn*wt(i)*wt(j)
++    g2_point=v(:,1)+de*eta+dp*psi+dep*eta*psi
++    call tapered_background_epochs(g2_point,times,b)
++    do t=1,size(times)
++     bx=b(1,t);by=b(2,t);bz=b(3,t)
++     bdotn=2.5e9_real64*(xn*bx+yn*by+zn*bz)*wt(i)*wt(j)
++     bsq=bx*bx+by*by+bz*bz
++     qf(1,t)=qf(1,t)+bdotn
++     qf(2,t)=qf(2,t)+area*bsq
++     qf(3,t)=qf(3,t)+area*bx
++     qf(4,t)=qf(4,t)+area*by
++     qf(5,t)=qf(5,t)+area*bz
++     qf(6,t)=qf(6,t)+bdotn*bx
++     qf(7,t)=qf(7,t)+bdotn*by
++     qf(8,t)=qf(8,t)+bdotn*bz
++    enddo
++    ! Pressure correction rounds the bilinear product in a different order.
++    point=v(:,1)+eta*de+psi*dp+eta*psi*pressure_dep
++    da=cube_cross(de+psi*pressure_dep,dp+eta*pressure_dep)
++    weight=wt(i)*wt(j)/4
++    if(any(transfer(point,[0_int64],3)/=transfer(g2_point,[0_int64],3))) &
++     call tapered_background_epochs(point,times,b)
++    do t=1,size(times)
++     pressure=dot_product(b(:,t),b(:,t))/2
++     correction(:,t)=correction(:,t)+weight*pi4inv*pressure*(da-normal*norm2(da))
++    enddo
++   enddo
++  enddo
++  do t=1,size(times)
++   qf(6:8,t)=qf(6:8,t)/(qf(1,t)+1.e-20_real64)
++   qf(1:5,t)=qf(1:5,t)/face_area
++  enddo
++ end subroutine
++ logical function exterior_harmonic_face(v)
++  use ct_physical_bg,only:length_cm
++  real(real64),intent(in)::v(3,4)
++  real(real64)::box_distance(3),scale,radius_limit
++  ! Each quadrature point is in the vertices' bounding box up to rounding.
++  call demand(length_cm>0,'configured harmonic face taper')
++  box_distance=max(0._real64,minval(v,dim=2),-maxval(v,dim=2))
++  scale=max(maxval(abs(v)),24._real64*length_cm)
++  radius_limit=24._real64*length_cm+128._real64*epsilon(scale)*scale
++  exterior_harmonic_face=norm2(box_distance)>radius_limit
++ end function
++
++ subroutine balance_harmonic_faces(world,geometry,owned,times,results,worked)
++  type(MPI_Comm),intent(in)::world
++  real(real64),intent(in)::geometry(:,:),times(:)
++  integer,intent(in)::owned
++  real(real64),intent(out)::results(:,:,:)
++  integer,intent(out)::worked
++  type(MPI_Comm)::shared
++  integer::nt,rank,peers,st,total,owner_start,lo,hi,d,i,width
++  integer,allocatable::counts(:),out_count(:),out_displ(:),in_count(:),in_displ(:)
++  real(real64),allocatable::jobs(:,:),answers(:,:,:)
++  real(real64)::qf(8,size(times)),pressure(3,size(times))
++  nt=size(times)
++  call MPI_Comm_split_type(world,MPI_COMM_TYPE_SHARED,0,MPI_INFO_NULL,shared,st)
++  call demand(st==MPI_SUCCESS,'node-local harmonic face communicator')
++  call MPI_Comm_rank(shared,rank,st)
++  call demand(st==MPI_SUCCESS,'node-local harmonic rank')
++  call MPI_Comm_size(shared,peers,st)
++  call demand(st==MPI_SUCCESS,'node-local harmonic ranks')
++  allocate(counts(peers),out_count(peers),out_displ(peers),in_count(peers),in_displ(peers))
++  call MPI_Allgather(owned,1,MPI_INTEGER,counts,1,MPI_INTEGER,shared,st)
++  call demand(st==MPI_SUCCESS,'node-local owned face counts')
++  total=sum(counts)
++  owner_start=sum(counts(:rank))
++  ! Original owner intervals and balanced worker intervals share one
++  ! contiguous face numbering per node, so replies need no face IDs.
++  do d=1,peers
++   lo=max(owner_start,int(int(d-1,int64)*total/peers))
++   hi=min(owner_start+owned,int(int(d,int64)*total/peers))
++   out_count(d)=max(0,hi-lo)
++  enddo
++  call demand(sum(out_count)==owned,'balanced face request coverage')
++  call MPI_Alltoall(out_count,1,MPI_INTEGER,in_count,1,MPI_INTEGER,shared,st)
++  call demand(st==MPI_SUCCESS,'node-local worker face counts')
++  worked=sum(in_count)
++  call demand(worked==int(int(rank+1,int64)*total/peers-int(rank,int64)*total/peers), &
++   'balanced face worker coverage')
++  out_displ(1)=0;in_displ(1)=0
++  do d=2,peers
++   out_displ(d)=out_displ(d-1)+out_count(d-1)
++   in_displ(d)=in_displ(d-1)+in_count(d-1)
++  enddo
++  allocate(jobs(16,max(1,worked)),answers(11,nt,max(1,worked)))
++  call MPI_Alltoallv(geometry,16*out_count,16*out_displ,MPI_DOUBLE_PRECISION, &
++   jobs,16*in_count,16*in_displ,MPI_DOUBLE_PRECISION,shared,st)
++  call demand(st==MPI_SUCCESS,'balanced face geometry transfers')
++  do i=1,worked
++   call harmonic_face_epochs(reshape(jobs(1:12,i),[3,4]),jobs(16,i),jobs(13:15,i),times,qf,pressure)
++   answers(1:8,:,i)=qf
++   answers(9:11,:,i)=pressure
++  enddo
++  width=11*nt
++  call MPI_Alltoallv(answers,width*in_count,width*in_displ,MPI_DOUBLE_PRECISION, &
++   results,width*out_count,width*out_displ,MPI_DOUBLE_PRECISION,shared,st)
++  call demand(st==MPI_SUCCESS,'balanced face coefficient returns')
++  call MPI_Comm_free(shared,st)
++  call demand(st==MPI_SUCCESS,'close balanced face communicator')
++ end subroutine
++
++ subroutine prepare_balanced_harmonic_faces(c,times)
++  class(cube_model),intent(in)::c
++  real(real64),intent(in)::times(:)
++  integer::n(3),idx(3),ed(3),d,i,j,k,h,t,capacity,owned,worked
++  integer,allocatable::index(:,:)
++  real(real64)::v(3,4),area,tick
++  real(real64),allocatable::geometry(:,:),values(:,:,:)
++  n=c%n
++  capacity=3*product(n)+n(1)*n(2)+n(2)*n(3)+n(3)*n(1)
++  allocate(index(4,capacity),geometry(16,capacity))
++  owned=0;tick=MPI_Wtime()
++  do d=1,3
++   do k=1,n(3)+merge(1,0,d==3);do j=1,n(2)+merge(1,0,d==2);do i=1,n(1)+merge(1,0,d==1)
++    idx=[i,j,k];call get_face(c,d,idx,v)
++    if(exterior_harmonic_face(v))cycle
++    ed=idx;ed(d)=ed(d)-1
++    owned=owned+1
++    index(:,owned)=[ed,d]
++    geometry(1:12,owned)=reshape(v,[12])
++    geometry(13:15,owned)=c%area(:,i,j,k,d)
++    geometry(16,owned)=norm2(cube_quad(v))
++   enddo;enddo;enddo
++  enddo
++  allocate(values(11,size(times),max(owned,1)))
++  call balance_harmonic_faces(MPI_COMM_WORLD,geometry,owned,times,values,worked)
++  do h=1,owned
++   i=index(1,h);j=index(2,h);k=index(3,h);d=index(4,h);area=geometry(16,h)
++   yy_hydro_quad_coef(:,:,i,j,k,d)=values(:,:,h)
++   do t=1,size(times)
++    yy_hydro_quad_coef(6:8,t,i,j,k,d)=values(6:8,t,h)*(values(1,t,h)+1.e-20_real64/area)
++   enddo
++  enddo
++  write(*,*)'EARTH128_FACE_BALANCE rank/owned/worked/seconds=',c%rank,owned,worked,MPI_Wtime()-tick
++ end subroutine
++
+  subroutine prepare_hydro_time_reference(c)
+   ! Same original CT representation as actual q: m0/G2 cell plus native BZZ
+   ! of total flux minus stored m0/G2 normal flux. Do not substitute a
+@@ -1001,6 +1216,13 @@
+   real(real64),external::gint,diagnostic_full_ax,diagnostic_full_ay,diagnostic_full_az,diagnostic_full_bx,diagnostic_full_by,diagnostic_full_bz
+   integer::n(3),i,j,k,d,idx(3),ed(3),p(3),sample,st
+   logical::bounded(8),positive(8)
++  logical::batch_epochs,batch_checked,batch_tapered,tapered_checked,batch_faces,faces_checked,balance_faces
++  character(1)::batch_setting
++  real(real64)::epoch_times(ns),witness_line,witness_field(3)
++  real(real64)::face_batch(8,ns),pressure_batch(3,ns)
++  real(real64),allocatable::uncut_line(:,:,:,:,:),uncut_field(:,:,:,:,:,:)
++  real(real64),allocatable::tapered_line(:,:,:,:,:),tapered_field(:,:,:,:,:,:)
++  integer::epoch
+   n=c%n
+   call demand(.not.allocated(yy_hydro_full_quad),'one HYDRO reference per model')
+   allocate(yy_hydro_full_quad,mold=c%background_quad);yy_hydro_full_quad=0
+@@ -1017,6 +1239,33 @@
+   allocate(yy_bfield_edge_reference(3,0:n(1),0:n(2),0:n(3),3));yy_bfield_edge_reference=0
+   allocate(edge_vector(3,0:n(1),0:n(2),0:n(3),3))
+   bounded=.false.;positive=.false.
++  call get_environment_variable('CUBE_EARTH128_BATCH_EPOCHS',batch_setting,status=st)
++  batch_epochs=st==0.and.batch_setting=='1'.and.c%mode>=2
++  call get_environment_variable('CUBE_EARTH128_BATCH_TAPERED',batch_setting,status=st)
++  batch_tapered=st==0.and.batch_setting=='1'.and.c%mode>=2
++  call get_environment_variable('CUBE_EARTH128_BATCH_FACES',batch_setting,status=st)
++  batch_faces=st==0.and.batch_setting=='1'.and.c%mode>=2
++  call get_environment_variable('CUBE_EARTH128_BALANCE_FACES',batch_setting,status=st)
++  balance_faces=st==0.and.batch_setting=='1'.and.batch_faces
++  batch_checked=.false.;tapered_checked=.false.;faces_checked=.false.
++  if(batch_faces.and.c%rank==0)write(*,*)'EARTH128_BATCH_FACES enabled'
++  if(batch_epochs.or.batch_tapered.or.batch_faces)then
++   do epoch=1,ns
++    epoch_times(epoch)=yy_spin_period_s*(epoch-1)/ns
++   enddo
++  endif
++  if(batch_epochs)then
++   allocate(uncut_line(ns,0:n(1),0:n(2),0:n(3),3),uncut_field(3,ns,0:n(1),0:n(2),0:n(3),3))
++   if(c%rank==0)write(*,*)'EARTH128_BATCH_EPOCHS enabled'
++  endif
++  if(batch_tapered)then
++   allocate(tapered_line(ns,0:n(1),0:n(2),0:n(3),3),tapered_field(3,ns,0:n(1),0:n(2),0:n(3),3))
++   if(c%rank==0)write(*,*)'EARTH128_BATCH_TAPERED enabled'
++  endif
++  if(balance_faces)then
++   call diagnostic_full_set_time(epoch_times(1))
++   call prepare_balanced_harmonic_faces(c,epoch_times)
++  endif
+   do sample=1,ns
+    t=yy_spin_period_s*(sample-1)/ns
+    call diagnostic_full_set_time(t);call diagnostic_full_A_set_time(t)
+@@ -1028,13 +1277,40 @@
+       do i=0,n(1)
+        idx=[i,j,k];if(idx(d)==0)cycle
+        p=idx;p(d)=p(d)-1;a=c%xv(:,p(1),p(2),p(3));b=c%xv(:,i,j,k)
+-       line=(b(1)-a(1))*gint(diagnostic_full_ax,a(1),a(2),a(3),b(1),b(2),b(3)) &
+-        +(b(2)-a(2))*gint(diagnostic_full_ay,a(1),a(2),a(3),b(1),b(2),b(3)) &
+-        +(b(3)-a(3))*gint(diagnostic_full_az,a(1),a(2),a(3),b(1),b(2),b(3))
+-       ap(i,j,k,d)=line
+-       edge_vector(:,i,j,k,d)=[gint(diagnostic_full_bx,a(1),a(2),a(3),b(1),b(2),b(3)), &
+-        gint(diagnostic_full_by,a(1),a(2),a(3),b(1),b(2),b(3)), &
+-        gint(diagnostic_full_bz,a(1),a(2),a(3),b(1),b(2),b(3))]
++       if(batch_tapered)then
++        if(sample==1)then
++         call induction_reference_edge_epochs(a,b,epoch_times,tapered_line(:,i,j,k,d),tapered_field(:,:,i,j,k,d), &
++                                              tapered=.true.)
++         if(.not.tapered_checked)then
++          do epoch=1,ns
++           call diagnostic_full_set_time(epoch_times(epoch));call diagnostic_full_A_set_time(epoch_times(epoch))
++           line=(b(1)-a(1))*gint(diagnostic_full_ax,a(1),a(2),a(3),b(1),b(2),b(3)) &
++            +(b(2)-a(2))*gint(diagnostic_full_ay,a(1),a(2),a(3),b(1),b(2),b(3)) &
++            +(b(3)-a(3))*gint(diagnostic_full_az,a(1),a(2),a(3),b(1),b(2),b(3))
++           ap(i,j,k,d)=line
++           edge_vector(:,i,j,k,d)=[gint(diagnostic_full_bx,a(1),a(2),a(3),b(1),b(2),b(3)), &
++            gint(diagnostic_full_by,a(1),a(2),a(3),b(1),b(2),b(3)), &
++            gint(diagnostic_full_bz,a(1),a(2),a(3),b(1),b(2),b(3))]
++           call demand(transfer(ap(i,j,k,d),0_int64)==transfer(tapered_line(epoch,i,j,k,d),0_int64) &
++            .and.all(transfer(edge_vector(:,i,j,k,d),[0_int64],3)== &
++            transfer(tapered_field(:,epoch,i,j,k,d),[0_int64],3)),'batch tapered GINT word agreement')
++          enddo
++          call diagnostic_full_set_time(t);call diagnostic_full_A_set_time(t)
++          write(*,*)'EARTH128_BATCH_TAPERED GINT word check rank=',c%rank
++          tapered_checked=.true.
++         endif
++        endif
++        ap(i,j,k,d)=tapered_line(sample,i,j,k,d)
++        edge_vector(:,i,j,k,d)=tapered_field(:,sample,i,j,k,d)
++       else
++        line=(b(1)-a(1))*gint(diagnostic_full_ax,a(1),a(2),a(3),b(1),b(2),b(3)) &
++         +(b(2)-a(2))*gint(diagnostic_full_ay,a(1),a(2),a(3),b(1),b(2),b(3)) &
++         +(b(3)-a(3))*gint(diagnostic_full_az,a(1),a(2),a(3),b(1),b(2),b(3))
++        ap(i,j,k,d)=line
++        edge_vector(:,i,j,k,d)=[gint(diagnostic_full_bx,a(1),a(2),a(3),b(1),b(2),b(3)), &
++         gint(diagnostic_full_by,a(1),a(2),a(3),b(1),b(2),b(3)), &
++         gint(diagnostic_full_bz,a(1),a(2),a(3),b(1),b(2),b(3))]
++       endif
+       enddo
+      enddo
+     enddo
+@@ -1088,13 +1364,50 @@
+      do j=1,n(2)+merge(1,0,d==2)
+       do i=1,n(1)+merge(1,0,d==1)
+        idx=[i,j,k];ed=idx;ed(d)=ed(d)-1;call get_face(c,d,idx,v);area=norm2(cube_quad(v))
+-       call diagnostic_full_g2int(qf(1),qf(2),qf(3),qf(4),qf(5),qf(6),qf(7),qf(8),area, &
+-        v(1,1),v(1,2),v(1,4),v(1,3),v(2,1),v(2,2),v(2,4),v(2,3),v(3,1),v(3,2),v(3,4),v(3,3))
+-       yy_hydro_quad_coef(1:8,sample,ed(1),ed(2),ed(3),d)=qf
+-       yy_hydro_quad_coef(6:8,sample,ed(1),ed(2),ed(3),d)=qf(6:8)*(qf(1)+1.e-20_real64/area)
+-       yy_hydro_quad_coef(1,sample,ed(1),ed(2),ed(3),d)=phi_ref(ed(1),ed(2),ed(3),d)/area
+-       call diagnostic_full_pressure_delta(v,c%area(:,idx(1),idx(2),idx(3),d),corr)
+-       yy_hydro_quad_coef(9:11,sample,ed(1),ed(2),ed(3),d)=corr
++       if(batch_faces)then
++        if(sample==1)then
++         if(.not.balance_faces) &
++          call harmonic_face_epochs(v,area,c%area(:,idx(1),idx(2),idx(3),d),epoch_times,face_batch,pressure_batch)
++         if(.not.faces_checked)then
++          do epoch=1,ns
++           call diagnostic_full_set_time(epoch_times(epoch))
++           call diagnostic_full_g2int(qf(1),qf(2),qf(3),qf(4),qf(5),qf(6),qf(7),qf(8),area, &
++            v(1,1),v(1,2),v(1,4),v(1,3),v(2,1),v(2,2),v(2,4),v(2,3),v(3,1),v(3,2),v(3,4),v(3,3))
++           call diagnostic_full_pressure_delta(v,c%area(:,idx(1),idx(2),idx(3),d),corr)
++           if(balance_faces)then
++            qf(6:8)=qf(6:8)*(qf(1)+1.e-20_real64/area)
++            call demand(all(transfer([qf,corr],[0_int64],11)== &
++             transfer(yy_hydro_quad_coef(:,epoch,ed(1),ed(2),ed(3),d),[0_int64],11)), &
++             'balanced G2INT and pressure word agreement')
++           else
++            call demand(all(transfer(qf,[0_int64],8)==transfer(face_batch(:,epoch),[0_int64],8)) &
++             .and.all(transfer(corr,[0_int64],3)==transfer(pressure_batch(:,epoch),[0_int64],3)), &
++             'batched G2INT and pressure word agreement')
++           endif
++          enddo
++          call diagnostic_full_set_time(t)
++          write(*,*)'EARTH128_BATCH_FACES G2INT word check rank=',c%rank
++          faces_checked=.true.
++         endif
++         if(.not.balance_faces)then
++          yy_hydro_quad_coef(1:8,:,ed(1),ed(2),ed(3),d)=face_batch
++          do epoch=1,ns
++           yy_hydro_quad_coef(6:8,epoch,ed(1),ed(2),ed(3),d)= &
++            face_batch(6:8,epoch)*(face_batch(1,epoch)+1.e-20_real64/area)
++          enddo
++          yy_hydro_quad_coef(9:11,:,ed(1),ed(2),ed(3),d)=pressure_batch
++         endif
++        endif
++        yy_hydro_quad_coef(1,sample,ed(1),ed(2),ed(3),d)=phi_ref(ed(1),ed(2),ed(3),d)/area
++       else
++        call diagnostic_full_g2int(qf(1),qf(2),qf(3),qf(4),qf(5),qf(6),qf(7),qf(8),area, &
++         v(1,1),v(1,2),v(1,4),v(1,3),v(2,1),v(2,2),v(2,4),v(2,3),v(3,1),v(3,2),v(3,4),v(3,3))
++        yy_hydro_quad_coef(1:8,sample,ed(1),ed(2),ed(3),d)=qf
++        yy_hydro_quad_coef(6:8,sample,ed(1),ed(2),ed(3),d)=qf(6:8)*(qf(1)+1.e-20_real64/area)
++        yy_hydro_quad_coef(1,sample,ed(1),ed(2),ed(3),d)=phi_ref(ed(1),ed(2),ed(3),d)/area
++        call diagnostic_full_pressure_delta(v,c%area(:,idx(1),idx(2),idx(3),d),corr)
++        yy_hydro_quad_coef(9:11,sample,ed(1),ed(2),ed(3),d)=corr
++       endif
+       enddo
+      enddo
+     enddo
+@@ -1109,7 +1422,25 @@
+        ! A straight segment with both endpoints inside the ball stays inside.
+        ! Its existing field and line integral already use unit taper.
+        if(max(norm2(a),norm2(b))<=16._real64*c%rp)cycle
++       if(batch_epochs)then
++        if(sample==1)then
++         call induction_reference_edge_epochs(a,b,epoch_times,uncut_line(:,i,j,k,d),uncut_field(:,:,i,j,k,d))
++         if(.not.batch_checked)then
++          do epoch=1,ns
++           call induction_reference_edge(a,b,epoch_times(epoch),witness_line,witness_field)
++           call demand(transfer(witness_line,0_int64)==transfer(uncut_line(epoch,i,j,k,d),0_int64) &
++            .and.all(transfer(witness_field,[0_int64],3)== &
++            transfer(uncut_field(:,epoch,i,j,k,d),[0_int64],3)),'batch native GINT word agreement')
++          enddo
++          write(*,*)'EARTH128_BATCH_EPOCHS GINT word check rank=',c%rank
++          batch_checked=.true.
++         endif
++        endif
++        ap(i,j,k,d)=uncut_line(sample,i,j,k,d)
++        edge_vector(:,i,j,k,d)=uncut_field(:,sample,i,j,k,d)
++       else
+        call induction_reference_edge(a,b,t,ap(i,j,k,d),edge_vector(:,i,j,k,d))
++       endif
+       enddo
+      enddo
+     enddo
+--- a/event128/inherited/yy_ct_provider/tagged_harmonic_body.inc
++++ b/event128/inherited/yy_ct_provider/tagged_harmonic_body.inc
+@@ -1,40 +1,51 @@
+-static void evaluate_magnetic_harmonics(gamera_no_vec3 point, double time, int m0_only, 
+-                                        gamera_no_vec3 *B_cart, gamera_no_vec3 *A_cart) {
+-    double x = point.value[0];
+-    double y = point.value[1];
+-    double z = point.value[2];
+-    double r = sqrt(x*x + y*y + z*z);
+-    
+-    // Initialize outputs
+-    for (int i = 0; i < GAMERA_NO_DIM; i++) { 
+-        B_cart->value[i] = 0.0; 
+-        if (A_cart != NULL) A_cart->value[i] = 0.0; 
++/* Constants depend only on the fixed harmonic coefficient set. */
++static int ct_degree;
++static double ct_diagonal[SH_N_MAX + 1];
++static double ct_legendre_a[SH_N_MAX + 1][SH_N_MAX + 1];
++static double ct_legendre_b[SH_N_MAX + 1][SH_N_MAX + 1];
++
++static void ct_prepare_harmonics(void) {
++    ct_degree = sh_active_degree();
++    for (int n = 1; n <= ct_degree; ++n) {
++        ct_diagonal[n] = (n == 1) ? 1.0 : sqrt((double)(2 * n - 1) / (2.0 * n));
++        for (int m = 0; m < n; ++m) {
++            ct_legendre_a[n][m] = (2.0 * n - 1.0) / sqrt((double)(n * n - m * m));
++            ct_legendre_b[n][m] = sqrt((double)((n - 1) * (n - 1) - m * m) / (double)(n * n - m * m));
++        }
+     }
+-    if (r < 1e-10) return;
+-
+-    double theta = acos(z / r);
+-    double phi_grid = atan2(y, x);
+-    
+-    // --- APPLY COROTATION ---
+-    // Extract rotation rate from MI Config
+-    double omega_code = 0.0;
+-#ifdef GAMERA_MI_COUPLING
+-    omega_code = mi_config.omega_rad_s * norm_config.Time_Norm;
+-#endif
+-    
+-    // Rotate the longitude into the geographic frame for evaluation
+-    double phase0 = 0.0;
+-#ifdef GAMERA_MI_COUPLING
+-    phase0 = mi_config.rotation_phase0_rad;
+-#endif
+-    double phi_eff = phi_grid - (phase0 + omega_code * time);
++}
+ 
+-    double cos_theta = cos(theta);
++struct ct_spatial_terms {
++    double x, y, z;
++    double phi_grid, cos_grid, sin_grid, cos_theta, sin_theta, nT_to_code;
++    double br[SH_N_MAX + 1][SH_N_MAX + 1];
++    double btheta[SH_N_MAX + 1][SH_N_MAX + 1];
++    double bphi[SH_N_MAX + 1][SH_N_MAX + 1];
++    int tiny_radius;
++};
++
++static void prepare_spatial_terms(const double point[3], struct ct_spatial_terms *prepared) {
++    const double x = point[0], y = point[1], z = point[2];
++    const double r = sqrt(x*x + y*y + z*z);
++    prepared->tiny_radius = r < 1e-10;
++    if (prepared->tiny_radius) return;
++    prepared->x = x;
++    prepared->y = y;
++    prepared->z = z;
++    const double theta = acos(z / r);
++    const double phi_grid = atan2(y, x);
++    const double cos_theta = cos(theta);
+     double sin_theta = sin(theta);
+     if (sin_theta < 1e-10) sin_theta = 1e-10;
++    prepared->phi_grid = phi_grid;
++    prepared->cos_grid = cos(phi_grid);
++    prepared->sin_grid = sin(phi_grid);
++    prepared->cos_theta = cos_theta;
++    prepared->sin_theta = sin_theta;
++    prepared->nT_to_code = 1.0e-9 / norm_config.B_Norm;
+ 
+     // Calculate Schmidt semi-normalized Legendre polynomials and derivatives
+-    const int degree = sh_active_degree();
++    const int degree = ct_degree;
+     double P[SH_N_MAX + 1][SH_N_MAX + 1] = {0.0};
+     double dP[SH_N_MAX + 1][SH_N_MAX + 1] = {0.0};
+     P[0][0] = 1.0;
+@@ -44,13 +55,13 @@
+         for (int m = 0; m <= n; m++) {
+             if (n == m) {
+                 // Diagonal terms
+-                double S = (n == 1) ? 1.0 : sqrt((double)(2 * n - 1) / (2.0 * n));
++                double S = ct_diagonal[n];
+                 P[n][n] = S * sin_theta * P[n-1][n-1];
+                 dP[n][n] = S * (cos_theta * P[n-1][n-1] + sin_theta * dP[n-1][n-1]);
+             } else {
+                 // Off-diagonal terms
+-                double a = (2.0 * n - 1.0) / sqrt((double)(n * n - m * m));
+-                double b = sqrt((double)((n - 1) * (n - 1) - m * m) / (double)(n * n - m * m));
++                double a = ct_legendre_a[n][m];
++                double b = ct_legendre_b[n][m];
+                 
+                 P[n][m] = a * cos_theta * P[n-1][m] - b * (n > 1 ? P[n-2][m] : 0.0);
+                 dP[n][m] = a * (-sin_theta * P[n-1][m] + cos_theta * dP[n-1][m]) - b * (n > 1 ? dP[n-2][m] : 0.0);
+@@ -58,36 +69,64 @@
+         }
+     }
+ 
+-    double nT_to_code = 1.0e-9 / norm_config.B_Norm;
+-    double R_sim = (R_PLANET_KM * 1000.0) / norm_config.x_Norm;
++    const double R_sim = (R_PLANET_KM * 1000.0) / norm_config.x_Norm;
++    const double r_ratio = R_sim / r;
++    for (int n = 1; n <= degree; ++n) {
++        const double r_n2 = pow(r_ratio, n + 2);
++        for (int m = 0; m <= n; ++m) {
++            if (sh_coeffs_g[n][m] == 0.0 && sh_coeffs_h[n][m] == 0.0) continue;
++            prepared->br[n][m] = (n + 1) * r_n2 * P[n][m];
++            prepared->btheta[n][m] = r_n2 * dP[n][m];
++            prepared->bphi[n][m] = r_n2 * P[n][m] * m;
++        }
++    }
++}
++
++static void evaluate_prepared_harmonics(const struct ct_spatial_terms *prepared,
++                                        double time, int m0_only,
++                                        gamera_no_vec3 *B_cart, gamera_no_vec3 *A_cart) {
++    for (int i = 0; i < GAMERA_NO_DIM; ++i) {
++        B_cart->value[i] = 0.0;
++        A_cart->value[i] = 0.0;
++    }
++    if (prepared->tiny_radius) return;
++    const double x = prepared->x, y = prepared->y, z = prepared->z;
++    const double cos_grid = prepared->cos_grid, sin_grid = prepared->sin_grid;
++    const double cos_theta = prepared->cos_theta, sin_theta = prepared->sin_theta;
++    const double nT_to_code = prepared->nT_to_code;
++    const double omega_code = mi_config.omega_rad_s * norm_config.Time_Norm;
++    const double phi_eff = prepared->phi_grid - (mi_config.rotation_phase0_rad + omega_code * time);
++    const int degree = ct_degree;
++    const int last_order = m0_only ? 0 : degree;
++    double order_cos[SH_N_MAX + 1], order_sin[SH_N_MAX + 1];
++    for (int m = 0; m <= last_order; ++m) {
++        order_cos[m] = cos(m * phi_eff);
++        order_sin[m] = sin(m * phi_eff);
++    }
+ 
+     for (int n = 1; n <= degree; n++) {
+-        double r_ratio = R_sim / r;
+-        double r_n2 = pow(r_ratio, n + 2);
+-        
+         double Br_n = 0.0, Bth_n = 0.0, Bph_n = 0.0;
+ 
+-        for (int m = 0; m <= n; m++) {
+-            if (m0_only && m > 0) continue;
++        for (int m = 0; m <= n && m <= last_order; m++) {
+             
+             double g = sh_coeffs_g[n][m];
+             double h = sh_coeffs_h[n][m];
+             
+             if (g == 0.0 && h == 0.0) continue;
+ 
+-            double cos_mp = cos(m * phi_eff);
+-            double sin_mp = sin(m * phi_eff);
++            double cos_mp = order_cos[m];
++            double sin_mp = order_sin[m];
+ 
+-            Br_n += (n + 1) * r_n2 * P[n][m] * (g * cos_mp + h * sin_mp);
+-            Bth_n -= r_n2 * dP[n][m] * (g * cos_mp + h * sin_mp);
++            Br_n += prepared->br[n][m] * (g * cos_mp + h * sin_mp);
++            Bth_n -= prepared->btheta[n][m] * (g * cos_mp + h * sin_mp);
+             if (m > 0) {
+-                Bph_n += r_n2 * P[n][m] * m * (g * sin_mp - h * cos_mp) / sin_theta;
++                Bph_n += prepared->bphi[n][m] * (g * sin_mp - h * cos_mp) / sin_theta;
+             }
+         }
+ 
+         // Convert degree-n Spherical B to Cartesian B using the TRUE physical grid longitude (phi_grid)
+-        double Bx_n = (Br_n * sin_theta * cos(phi_grid) + Bth_n * cos_theta * cos(phi_grid) - Bph_n * sin(phi_grid)) * nT_to_code;
+-        double By_n = (Br_n * sin_theta * sin(phi_grid) + Bth_n * cos_theta * sin(phi_grid) + Bph_n * cos(phi_grid)) * nT_to_code;
++        double Bx_n = (Br_n * sin_theta * cos_grid + Bth_n * cos_theta * cos_grid - Bph_n * sin_grid) * nT_to_code;
++        double By_n = (Br_n * sin_theta * sin_grid + Bth_n * cos_theta * sin_grid + Bph_n * cos_grid) * nT_to_code;
+         double Bz_n = (Br_n * cos_theta - Bth_n * sin_theta) * nT_to_code;
+ 
+         B_cart->value[0] += Bx_n;
+@@ -102,3 +141,10 @@
+         }
+     }
+ }
++
++static void evaluate_magnetic_harmonics(gamera_no_vec3 point, double time, int m0_only,
++                                        gamera_no_vec3 *field, gamera_no_vec3 *potential) {
++    struct ct_spatial_terms prepared;
++    prepare_spatial_terms(point.value, &prepared);
++    evaluate_prepared_harmonics(&prepared, time, m0_only, field, potential);
++}
+--- a/event128/inherited/yy_ct_provider/yy_ct_provider.c
++++ b/event128/inherited/yy_ct_provider/yy_ct_provider.c
+@@ -26,6 +26,7 @@
+     norm_config.Time_Norm=time_unit_s;
+     mi_config.omega_rad_s=omega_rad_s;
+     mi_config.rotation_phase0_rad=phase_rad;
++    ct_prepare_harmonics();
+     configured=1;
+     return 0;
+ }
+@@ -48,3 +49,28 @@
+     }
+     return 0;
+ }
++
++/* The leading dimension of both output banks is the three Cartesian components. */
++int cube_yy_ct_evaluate_epochs(const double xyz[3], int count, const double *time,
++                               int m0_only, int tagged_taper, double *field, double *potential) {
++    if (!configured || !xyz || count < 1 || !time || !field || !potential ||
++        (m0_only != 0 && m0_only != 1) ||
++        (tagged_taper != 0 && tagged_taper != 1)) return -1;
++    for (int i = 0; i < 3; ++i) if (!isfinite(xyz[i])) return -1;
++    const double radius = sqrt(xyz[0]*xyz[0]+xyz[1]*xyz[1]+xyz[2]*xyz[2]);
++    if (!(radius > 0.0)) return -1;
++    const double w = tagged_taper ? cubic_ramp_down(radius, 16.0, 8.0) : 1.0;
++    struct ct_spatial_terms prepared;
++    prepare_spatial_terms(xyz, &prepared);
++    for (int step = 0; step < count; ++step) {
++        gamera_no_vec3 b, a;
++        if (!isfinite(time[step])) return -1;
++        evaluate_prepared_harmonics(&prepared, time[step], m0_only, &b, &a);
++        for (int i = 0; i < 3; ++i) {
++            field[3*(size_t)step+i] = w*b.value[i];
++            potential[3*(size_t)step+i] = w*a.value[i];
++            if (!isfinite(field[3*(size_t)step+i]) || !isfinite(potential[3*(size_t)step+i])) return -1;
++        }
++    }
++    return 0;
++}
+--- a/source/ct_physical_callbacks/ct_physical_callbacks.f90
++++ b/source/ct_physical_callbacks/ct_physical_callbacks.f90
+@@ -1,7 +1,7 @@
+ module ct_physical_bg
+  use iso_c_binding,only:c_double
+  use iso_fortran_env,only:real64
+- use lfm_cube_yy_background,only:cube_yy_evaluate_cgs
++ use lfm_cube_yy_background,only:cube_yy_evaluate_cgs,cube_yy_evaluate_cgs_epochs
+  use,intrinsic::ieee_arithmetic,only:ieee_is_finite
+  implicit none
+  real(real64),save::epoch=0,length_cm=0
+@@ -31,6 +31,33 @@
+  real(real64)::v,b(3)
+  call memo([x,y,z],epoch,b);v=b(i)
+  end function
++ subroutine tapered_background_epochs(x,times,b,a)
++ real(real64),intent(in)::x(3),times(:)
++ real(real64),intent(out)::b(3,size(times))
++ real(real64),optional,intent(out)::a(3,size(times))
++ real(real64)::r,w,dw,gradient(3),cross(3)
++ real(real64)::work_b(3,size(times)),work_a(3,size(times))
++ integer::st,t
++ r=norm2(x)
++ if(r<=0.or.length_cm<=0)error stop 'original CT field point/context'
++ call weight(r/length_cm,w,dw)
++ if(dw==0.or.present(a))then
++  call cube_yy_evaluate_cgs_epochs(x,times,0,1,b,work_a,st)
++  if(st/=0)error stop 'batched tapered planetary field'
++  if(present(a))a=work_a
++ endif
++ if(dw/=0)then
++  call cube_yy_evaluate_cgs_epochs(x,times,0,0,work_b,work_a,st)
++  if(st/=0)error stop 'batched untapered planetary field'
++  gradient=(dw/length_cm)*(x/r)
++  do t=1,size(times)
++   cross=[gradient(2)*work_a(3,t)-gradient(3)*work_a(2,t), &
++          gradient(3)*work_a(1,t)-gradient(1)*work_a(3,t), &
++          gradient(1)*work_a(2,t)-gradient(2)*work_a(1,t)]
++   b(:,t)=w*work_b(:,t)+cross
++  enddo
++ endif
++ end subroutine
+ end module
+ subroutine ct_phys_set_time(t)
+  use ct_physical_bg
+--- a/source/lfm_cube_yy_background/lfm_cube_yy_background.f90
++++ b/source/lfm_cube_yy_background/lfm_cube_yy_background.f90
+@@ -6,7 +6,7 @@
+  private
+  public::cube_yy_background_configure,cube_yy_background_context,cube_yy_background_ready
+  public::cube_yy_evaluate_cgs,cube_yy_context_potential,cube_yy_static_background
+- public::cube_yy_ct_evaluate
++ public::cube_yy_ct_evaluate,cube_yy_evaluate_cgs_epochs
+  real(c_double),save::length_cm=0,field_gauss=0,time_unit=0,context_time=0
+  integer(c_int),save::background_role=0,context_role=0
+  logical,save::ready=.false.
+@@ -23,6 +23,13 @@
+    integer(c_int),value::role,taper
+    real(c_double),intent(out)::b(3),a(3)
+   end function
++  integer(c_int) function cube_yy_ct_evaluate_epochs(xyz,count,times,role,taper,b,a) &
++    bind(C,name='cube_yy_ct_evaluate_epochs')
++   import c_double,c_int
++   real(c_double),intent(in)::xyz(3),times(*)
++   integer(c_int),value::count,role,taper
++   real(c_double),intent(out)::b(3,*),a(3,*)
++  end function
+  end interface
+ contains
+  subroutine cube_yy_background_configure(length_m,magnetic_tesla,time_s,omega,phase,status)
+@@ -59,6 +66,18 @@
+   if(status/=0) return
+   b=bc*field_gauss;a=ac*field_gauss*length_cm
+  end subroutine
++ subroutine cube_yy_evaluate_cgs_epochs(x,times,role,taper,b,a,status)
++  real(c_double),intent(in)::x(3),times(:)
++  integer,intent(in)::role,taper
++  real(c_double),intent(out)::b(3,size(times)),a(3,size(times))
++  integer,intent(out)::status
++  real(c_double)::bc(3,size(times)),ac(3,size(times))
++  if(.not.ready) error stop 'YY background units not configured'
++  status=cube_yy_ct_evaluate_epochs(x/length_cm,size(times,kind=c_int),times/time_unit, &
++   int(role,c_int),int(taper,c_int),bc,ac)
++  if(status/=0) return
++  b=bc*field_gauss;a=ac*field_gauss*length_cm
++ end subroutine
+  subroutine cube_yy_context_potential(x,a)
+   real(c_double),intent(in)::x(3)
+   real(c_double),intent(out)::a(3)
