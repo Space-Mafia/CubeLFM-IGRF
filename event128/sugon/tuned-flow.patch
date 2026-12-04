@@ -1,0 +1,1279 @@
+--- a/event128/compiled/lfm_cube_evolution.f90
++++ b/event128/compiled/lfm_cube_evolution.f90
+@@ -9,7 +9,8 @@
+  use lfm_cube_mesh
+  use lfm_cube_mpi
+  use lfm_cube_native_geometry
+- use lfm_cube_yy_background,only:cube_yy_background_context,cube_yy_background_ready
++ use lfm_cube_yy_background,only:cube_yy_background_context,cube_yy_background_ready, &
++  cube_yy_context_potential,cube_yy_static_background
+  use lfm_cube_yy_mapping,only:yy_corotation_edge
+  use yy_hydro_reference_basis,only:yy_reference_coefficients,yy_reference_at
+  use lfm_cube_yy_boundary,only:yy_boundary_ghost
+@@ -33,6 +34,10 @@
+ 
+  real(real64),allocatable,save::direct_cell_bank(:,:,:),direct_face_bank(:,:,:),direct_edge_bank(:,:,:),direct_quad_bank(:,:,:)
+  real(real64),allocatable,save::direct_quad_values(:,:,:,:,:)
++ real(real64),allocatable,save::next_cell(:,:,:,:),next_face(:,:,:,:)
++ real(real64),allocatable,save::next_edge(:,:,:,:,:),next_quad(:,:,:,:,:)
++ real(real64),save::next_reference_epoch=0
++ integer,save::next_reference_step=-1
+  integer(c_int),allocatable,save::direct_cell_active(:),direct_face_active(:),direct_edge_active(:),direct_quad_active(:)
+  private
+  public::cube_model,earth_wind,earth_tail_mix,earth_outer_primitive
+@@ -102,6 +107,9 @@
+   real(real64)::outer_seconds(3)=0
+   real(real64)::guard_boundary_seconds=0,face_guard_seconds(3)=0,staggered_guard_seconds(3)=0
+   logical,private::pack_earth128_planes=.false.,fast_reference_scatter=.false.
++  logical,private::packed_reference_only=.false.
++  logical,private::cache_predictor_donors=.false.
++  logical,private::overlap_hydro_flux=.false.
+   logical::mi_enabled=.false.
+   real(real64)::mi_cadence=10,mi_next=10
+   integer::mi_updates=0
+@@ -140,7 +148,26 @@
+   procedure::couple=>model_couple
+   procedure::dump_mi=>model_dump_mi
+  end type
++ abstract interface
++  subroutine vector_field(x,value)
++   import real64
++   real(real64),intent(in)::x(3)
++   real(real64),intent(out)::value(3)
++  end subroutine
++ end interface
++
+  interface
++  subroutine select_face_recurrence(enabled) bind(C,name='cube_yy_ct_face_recurrence')
++   import c_int
++   integer(c_int),value::enabled
++  end subroutine
++  subroutine scatter_quadrature_plane(points,sites,floor,raw,packed) bind(C,name='cube_yy_scatter_quadrature_plane')
++   import c_int,c_double
++   integer(c_int),value::points
++   integer(c_int),intent(in)::sites(*)
++   real(c_double),intent(in)::floor(*),raw(*)
++   real(c_double),intent(out)::packed(*)
++  end subroutine
+   subroutine scatter_quadrature(points,sites,floor,raw,full,pressure,packed) bind(C,name='cube_yy_scatter_quadrature')
+    import c_int,c_double
+    integer(c_int),value::points
+@@ -195,6 +222,19 @@
+    real(c_double),value::time,spin_rate
+    real(c_double),intent(out)::result(*)
+   end function
++  integer(c_int) function reference_pair_in_window(time,next) bind(C)
++   import c_int,c_double
++   real(c_double),value::time,next
++  end function
++  integer(c_int) function reference_taylor_pair(slot,n,bank,active,time,next,spin_rate,result,future) &
++    bind(C,name='cube_yy_reference_taylor_pair')
++   import c_int,c_double
++   integer(c_int),value::slot,n
++   integer(c_int),intent(in)::active(*)
++   real(c_double),intent(in)::bank(*)
++   real(c_double),value::time,next,spin_rate
++   real(c_double),intent(out)::result(*),future(*)
++  end function
+   integer(c_int) function direct_reference_eval(count,bank,active,w,r) bind(C,name='cube_yy_direct_reference_evaluate')
+    import c_int,c_double
+    integer(c_int),value::count
+@@ -388,6 +428,10 @@
+   c%diagnostic_trace=st==0.and.trim(trace)=='1'
+   call get_environment_variable('CUBE_SWEEP_CACHE',trace,status=st)
+   c%sweep_cache_enabled=st==0.and.trim(trace)=='1'
++  call get_environment_variable('CUBE_EARTH128_PREDICTOR_HISTORY',trace,status=st)
++  c%cache_predictor_donors=st==0.and.trim(trace)=='1'
++  call get_environment_variable('CUBE_EARTH128_HYDRO_BFIELD_OVERLAP',trace,status=st)
++  c%overlap_hydro_flux=st==0.and.trim(trace)=='1'
+   if(c%rank==0) write(*,*) 'INIT_START'
+   call c%m%load(path,st);call demand(st==0,'input meridian')
+   call refinement_resample_meridian(c%m)
+@@ -434,6 +478,8 @@
+   if(c%pack_earth128_planes.and.c%rank==0)write(*,*)'EARTH128_PACK_PLANES enabled'
+   call get_environment_variable('CUBE_EARTH128_REFERENCE_SCATTER',trace,status=st)
+   c%fast_reference_scatter=st==0.and.trim(trace)=='1'.and.c%sweep_cache_enabled
++  call get_environment_variable('CUBE_EARTH128_PACKED_REFERENCE_ONLY',trace,status=st)
++  c%packed_reference_only=st==0.and.trim(trace)=='1'.and.c%fast_reference_scatter
+   if(c%rank==0) write(*,*) 'INIT_LAYOUT_PASS ',n
+   call c%p%init_mapped(c%layout,c%m,st);call demand(st==0,'active mapped geometry')
+   if(c%rank==0) write(*,*) 'INIT_ACTIVE_MESH_PASS'
+@@ -899,26 +945,43 @@
+    v(:,z)=c%xv(:,q(1,z),q(2,z),q(3,z))
+   enddo
+  end subroutine
++ subroutine vector_gint(field,left,right,average)
++  procedure(vector_field)::field
++  real(real64),intent(in)::left(3),right(3)
++  real(real64),intent(out)::average(3)
++  real(real64),parameter::nodes(6)=[.1252334085_real64,.3678314989_real64,.5873179542_real64, &
++    .7699026741_real64,.9041172563_real64,.9815606342_real64]
++  real(real64),parameter::weights(6)=[.2491470458_real64,.2334925365_real64,.2031674267_real64, &
++    .1600783285_real64,.1069393259_real64,.0471753363_real64]
++  real(real64)::half(3),midpoint(3),plus(3),minus(3)
++  integer::node
++  half=(right-left)*.5_real64
++  midpoint=.5_real64*(left+right)
++  average=0._real64
++  do node=1,size(nodes)
++   call field(midpoint+nodes(node)*half,plus)
++   call field(midpoint-nodes(node)*half,minus)
++   average=average+weights(node)*(plus+minus)
++  enddo
++  average=.5_real64*average
++ end subroutine
+  subroutine add_initial_dipole(c)
+   class(cube_model),intent(inout)::c
+   real(real64),allocatable::ap(:,:,:,:)
+-  real(real64)::a(3),b(3),s
+-  real(real64),external::gint,cube_yy_ax,cube_yy_ay,cube_yy_az
++  real(real64)::a(3),b(3),potential(3)
+   integer::d,i,j,k,l,idx(3),p(3),st,n(3)
+   call demand(cube_yy_background_ready(),'explicit tagged YY provider configuration required')
+   call cube_yy_background_context(c%time,0)
+   n=c%n;allocate(ap,mold=c%phi);ap=0
+-  ! Byte-extracted native GINT and cube_yy_ax/cube_yy_ay/cube_yy_az provide the original line rule.
++  ! Integrate all three potential components with the original GINT rule.
+   do d=1,3
+    do k=0,n(3)
+     do j=0,n(2)
+      do i=0,n(1)
+       idx=[i,j,k];if(idx(d)==0) cycle
+       p=idx;p(d)=p(d)-1;a=c%xv(:,p(1),p(2),p(3));b=c%xv(:,i,j,k)
+-      s=(b(1)-a(1))*gint(cube_yy_ax,a(1),a(2),a(3),b(1),b(2),b(3)) &
+-       +(b(2)-a(2))*gint(cube_yy_ay,a(1),a(2),a(3),b(1),b(2),b(3)) &
+-       +(b(3)-a(3))*gint(cube_yy_az,a(1),a(2),a(3),b(1),b(2),b(3))
+-      ap(i,j,k,d)=s
++      call vector_gint(cube_yy_context_potential,a,b,potential)
++      ap(i,j,k,d)=(b(1)-a(1))*potential(1)+(b(2)-a(2))*potential(2)+(b(3)-a(3))*potential(3)
+      enddo
+     enddo
+    enddo
+@@ -931,7 +994,6 @@
+   class(cube_model),intent(inout)::c
+   integer::i,j,k,d,idx(3),st,n(3),p(3)
+   real(real64)::v(3,4),a(3),b(3),q(8)
+-  real(real64),external::gint,cube_yy_bxqq0,cube_yy_byqq0,cube_yy_bzqq0
+   n=c%n
+   do d=1,3
+    do k=0,n(3)
+@@ -951,8 +1013,7 @@
+       idx=[i,j,k]
+       if(idx(d)==0) cycle
+       p=idx;p(d)=p(d)-1;a=c%xv(:,p(1),p(2),p(3));b=c%xv(:,i,j,k)
+-      c%background_edge(:,i,j,k,d)=[gint(cube_yy_bxqq0,a(1),a(2),a(3),b(1),b(2),b(3)), &
+-       gint(cube_yy_byqq0,a(1),a(2),a(3),b(1),b(2),b(3)),gint(cube_yy_bzqq0,a(1),a(2),a(3),b(1),b(2),b(3))]
++      call vector_gint(cube_yy_static_background,a,b,c%background_edge(:,i,j,k,d))
+      enddo
+     enddo
+    enddo
+@@ -1218,7 +1279,8 @@
+   real(real64),external::gint,diagnostic_full_ax,diagnostic_full_ay,diagnostic_full_az,diagnostic_full_bx,diagnostic_full_by,diagnostic_full_bz
+   integer::n(3),i,j,k,d,idx(3),ed(3),p(3),sample,st
+   logical::bounded(8),positive(8)
+-  logical::batch_epochs,batch_checked,batch_tapered,tapered_checked,batch_faces,faces_checked,balance_faces
++  logical::batch_epochs,batch_checked,batch_tapered,tapered_checked,batch_faces,faces_checked,balance_faces,face_recurrence
++  real(real64)::expected_face(11,ns),face_scale(11),face_error(11)
+   character(1)::batch_setting
+   real(real64)::epoch_times(ns),witness_line,witness_field(3)
+   real(real64)::face_batch(8,ns),pressure_batch(3,ns)
+@@ -1249,6 +1311,8 @@
+   batch_faces=st==0.and.batch_setting=='1'.and.c%mode>=2
+   call get_environment_variable('CUBE_EARTH128_BALANCE_FACES',batch_setting,status=st)
+   balance_faces=st==0.and.batch_setting=='1'.and.batch_faces
++  call get_environment_variable('CUBE_EARTH128_FACE_RECURRENCE',batch_setting,status=st)
++  face_recurrence=st==0.and.batch_setting=='1'.and.balance_faces
+   batch_checked=.false.;tapered_checked=.false.;faces_checked=.false.
+   if(batch_faces.and.c%rank==0)write(*,*)'EARTH128_BATCH_FACES enabled'
+   if(batch_epochs.or.batch_tapered.or.batch_faces)then
+@@ -1266,7 +1330,9 @@
+   endif
+   if(balance_faces)then
+    call diagnostic_full_set_time(epoch_times(1))
++   if(face_recurrence)call select_face_recurrence(1_c_int)
+    call prepare_balanced_harmonic_faces(c,epoch_times)
++   if(face_recurrence)call select_face_recurrence(0_c_int)
+   endif
+   do sample=1,ns
+    t=yy_spin_period_s*(sample-1)/ns
+@@ -1378,17 +1444,32 @@
+            call diagnostic_full_pressure_delta(v,c%area(:,idx(1),idx(2),idx(3),d),corr)
+            if(balance_faces)then
+             qf(6:8)=qf(6:8)*(qf(1)+1.e-20_real64/area)
+-            call demand(all(transfer([qf,corr],[0_int64],11)== &
+-             transfer(yy_hydro_quad_coef(:,epoch,ed(1),ed(2),ed(3),d),[0_int64],11)), &
+-             'balanced G2INT and pressure word agreement')
++            if(face_recurrence)then
++             expected_face(:,epoch)=[qf,corr]
++            else
++             call demand(all(transfer([qf,corr],[0_int64],11)== &
++              transfer(yy_hydro_quad_coef(:,epoch,ed(1),ed(2),ed(3),d),[0_int64],11)), &
++              'balanced G2INT and pressure word agreement')
++            endif
+            else
+             call demand(all(transfer(qf,[0_int64],8)==transfer(face_batch(:,epoch),[0_int64],8)) &
+              .and.all(transfer(corr,[0_int64],3)==transfer(pressure_batch(:,epoch),[0_int64],3)), &
+              'batched G2INT and pressure word agreement')
+            endif
+           enddo
++          if(face_recurrence)then
++           face_scale=maxval(abs(expected_face),dim=2)
++           ! The Cartesian field sets a scale for small normal components.
++           face_scale(1)=maxval(face_scale([1,3,4,5]))
++           face_scale(9:11)=maxval(face_scale(9:11))
++           face_error=maxval(abs(expected_face-yy_hydro_quad_coef(:,:,ed(1),ed(2),ed(3),d)),dim=2)
++           call demand(all(ieee_is_finite(face_error)).and.all(face_error<=2.e-12_real64*face_scale), &
++            'balanced harmonic recurrence quadrature agreement')
++           write(*,*)'EARTH128_FACE_RECURRENCE check rank=',c%rank
++          else
++           write(*,*)'EARTH128_BATCH_FACES G2INT word check rank=',c%rank
++          endif
+           call diagnostic_full_set_time(t)
+-          write(*,*)'EARTH128_BATCH_FACES G2INT word check rank=',c%rank
+           faces_checked=.true.
+          endif
+          if(.not.balance_faces)then
+@@ -1712,32 +1793,91 @@
+   real(real64),intent(in)::bank(:,:,:),time,w(21)
+   real(real64),intent(out)::values(*)
+   logical,intent(in)::check
+-  real(real64),allocatable::original(:)
+-  real(real64)::scale,error
+   integer(c_int),intent(in)::count
+   integer(c_int)::st
+   st=reference_taylor(slot,count,bank,active,time,yy_spin_omega_rad_s,values)
+   call demand(st==0,'Taylor rotating reference cache')
+-  if(.not.check)return
++  if(check)call check_taylor_bank(slot,bank,active,time,w,values,count,.false.)
++ end subroutine
++ subroutine check_taylor_bank(slot,bank,active,time,w,values,count,paired)
++  integer(c_int),intent(in)::slot,count,active(:)
++  real(real64),intent(in)::bank(:,:,:),time,w(21),values(*)
++  logical,intent(in)::paired
++  real(real64),allocatable::original(:)
++  real(real64)::scale,error
++  integer(c_int)::st
+   allocate(original(count))
+   st=direct_reference_eval(count,bank,active,w,original)
+   call demand(st==0,'harmonic rotating reference witness')
++  if(paired)then
++   st=reference_taylor(slot,count,bank,active,time,yy_spin_omega_rad_s,original)
++   call demand(st==0,'single-epoch Taylor witness')
++   call demand(all(transfer(values(1:count),[0_int64],count)==transfer(original,[0_int64],count)), &
++    'paired Taylor reference words')
++   st=direct_reference_eval(count,bank,active,w,original)
++   call demand(st==0,'harmonic rotating reference witness')
++  endif
+   scale=maxval(abs(original))
+   error=maxval(abs(values(1:count)-original))
+   call demand(all(ieee_is_finite(values(1:count))).and.error<=5.e-15_real64*scale,'Taylor rotating reference peak error')
+  end subroutine
+- subroutine update_hydro_time_reference(c)
++ subroutine evaluate_paired_reference(c,epoch)
++  class(cube_model),intent(in)::c
++  real(real64),intent(in)::epoch
++  integer(c_int)::st
++  if(.not.allocated(next_cell))allocate(next_cell,mold=yy_hydro_cell_shift)
++  call demand(all(lbound(next_cell)==lbound(yy_hydro_cell_shift)),'paired Taylor buffer bounds')
++  st=reference_taylor_pair(0_c_int,int(size(yy_hydro_cell_shift),c_int),direct_cell_bank,direct_cell_active, &
++   c%time,epoch,yy_spin_omega_rad_s,yy_hydro_cell_shift,next_cell)
++  call demand(st==0,'paired Taylor rotating reference cache')
++  if(.not.allocated(next_face))allocate(next_face,mold=yy_bfield_face_reference)
++  call demand(all(lbound(next_face)==lbound(yy_bfield_face_reference)),'paired Taylor buffer bounds')
++  st=reference_taylor_pair(1_c_int,int(size(yy_bfield_face_reference),c_int),direct_face_bank,direct_face_active, &
++   c%time,epoch,yy_spin_omega_rad_s,yy_bfield_face_reference,next_face)
++  call demand(st==0,'paired Taylor rotating reference cache')
++  if(.not.allocated(next_edge))allocate(next_edge,mold=yy_bfield_edge_reference)
++  call demand(all(lbound(next_edge)==lbound(yy_bfield_edge_reference)),'paired Taylor buffer bounds')
++  st=reference_taylor_pair(2_c_int,int(size(yy_bfield_edge_reference),c_int),direct_edge_bank,direct_edge_active, &
++   c%time,epoch,yy_spin_omega_rad_s,yy_bfield_edge_reference,next_edge)
++  call demand(st==0,'paired Taylor rotating reference cache')
++  if(.not.allocated(next_quad))allocate(next_quad,mold=direct_quad_values)
++  call demand(all(lbound(next_quad)==lbound(direct_quad_values)),'paired Taylor buffer bounds')
++  st=reference_taylor_pair(3_c_int,int(size(direct_quad_values),c_int),direct_quad_bank,direct_quad_active, &
++   c%time,epoch,yy_spin_omega_rad_s,direct_quad_values,next_quad)
++  call demand(st==0,'paired Taylor rotating reference cache')
++  next_reference_step=c%step+1
++  next_reference_epoch=epoch
++ end subroutine
++ subroutine consume_paired_reference()
++  real(real64),allocatable::swap4(:,:,:,:),swap5(:,:,:,:,:)
++  call move_alloc(yy_hydro_cell_shift,swap4)
++  call move_alloc(next_cell,yy_hydro_cell_shift)
++  call move_alloc(swap4,next_cell)
++  call move_alloc(yy_bfield_face_reference,swap4)
++  call move_alloc(next_face,yy_bfield_face_reference)
++  call move_alloc(swap4,next_face)
++  call move_alloc(yy_bfield_edge_reference,swap5)
++  call move_alloc(next_edge,yy_bfield_edge_reference)
++  call move_alloc(swap5,next_edge)
++  call move_alloc(direct_quad_values,swap5)
++  call move_alloc(next_quad,direct_quad_values)
++  call move_alloc(swap5,next_quad)
++  next_reference_step=-1
++ end subroutine
++ subroutine update_hydro_time_reference(c,next_epoch)
+   class(cube_model),intent(inout)::c
++  real(real64),optional,intent(in)::next_epoch
+   real(real64)::values(11),shift(3),face_values(3),edge_values(3),phase,area,weights(21)
+   integer::n(3),i,j,k,d,ed(3),idx(3),a,b,ii,jj,kk
+   integer::status
+-  logical::check
+-  logical,save::configured=.false.,taylor=.false.
++  logical::check,paired
++  logical,save::configured=.false.,taylor=.false.,pair_enabled=.false.
+   character(1)::setting
+   if(.not.allocated(yy_hydro_quad_coef))return
+   if(.not.configured)then
+    call get_environment_variable('CUBE_REFERENCE_TAYLOR',setting,status=status)
+-   taylor=status==0.and.setting=='1'
++   taylor=status==0.and.(setting=='1'.or.setting=='2')
++   pair_enabled=taylor.and.setting=='2'
+    configured=.true.
+   endif
+   n=c%n;phase=yy_spin_omega_rad_s*c%time
+@@ -1748,6 +1888,30 @@
+   enddo
+   if(taylor.and.c%step>=2)then
+    check=c%step<=8.or.iand(c%step,c%step-1)==0.or.mod(c%step,250)==0
++   paired=pair_enabled.and.next_reference_step==c%step.and. &
++    transfer(next_reference_epoch,0_int64)==transfer(c%time,0_int64)
++   if(paired)then
++    call consume_paired_reference()
++   else
++    next_reference_step=-1
++    if(pair_enabled.and.present(next_epoch))then
++     if(reference_pair_in_window(c%time,next_epoch)/=0)then
++      call evaluate_paired_reference(c,next_epoch)
++      paired=.true.
++      if(c%step==2)write(*,*)'EARTH128_REFERENCE_TAYLOR_PAIR rank=',c%rank
++     endif
++    endif
++   endif
++   if(paired.and.check)then
++    call check_taylor_bank(0_c_int,direct_cell_bank,direct_cell_active,c%time,weights, &
++     yy_hydro_cell_shift,int(size(yy_hydro_cell_shift),c_int),.true.)
++    call check_taylor_bank(1_c_int,direct_face_bank,direct_face_active,c%time,weights, &
++     yy_bfield_face_reference,int(size(yy_bfield_face_reference),c_int),.true.)
++    call check_taylor_bank(2_c_int,direct_edge_bank,direct_edge_active,c%time,weights, &
++     yy_bfield_edge_reference,int(size(yy_bfield_edge_reference),c_int),.true.)
++    call check_taylor_bank(3_c_int,direct_quad_bank,direct_quad_active,c%time,weights, &
++     direct_quad_values,int(size(direct_quad_values),c_int),.true.)
++   else if(.not.paired)then
+    ! The direct banks are packed in the same flat order as their outputs.
+    call evaluate_taylor_bank(0_c_int,direct_cell_bank,direct_cell_active,c%time,weights, &
+     yy_hydro_cell_shift,int(size(yy_hydro_cell_shift),c_int),check)
+@@ -1757,6 +1921,7 @@
+     yy_bfield_edge_reference,int(size(yy_bfield_edge_reference),c_int),check)
+    call evaluate_taylor_bank(3_c_int,direct_quad_bank,direct_quad_active,c%time,weights, &
+     direct_quad_values,int(size(direct_quad_values),c_int),check)
++   endif
+    if(c%step==2.and.c%rank==0)write(*,*)'EARTH128_REFERENCE_TAYLOR peak checks passed'
+   else
+    call evaluate_direct_reference(weights)
+@@ -1765,12 +1930,18 @@
+    do d=1,3
+     do kk=1,size(c%sweep(d)%hydro)
+      associate(h=>c%sweep(d)%hydro(kk))
+-      call scatter_quadrature(int(size(h%reference_sites),c_int),h%reference_sites,h%reference_floor, &
+-       direct_quad_values,yy_hydro_full_quad,yy_background_pressure_correction,h%background)
++      if(c%packed_reference_only)then
++       call scatter_quadrature_plane(int(size(h%reference_sites),c_int),h%reference_sites,h%reference_floor, &
++        direct_quad_values,h%background)
++      else
++       call scatter_quadrature(int(size(h%reference_sites),c_int),h%reference_sites,h%reference_floor, &
++        direct_quad_values,yy_hydro_full_quad,yy_background_pressure_correction,h%background)
++      endif
+      end associate
+     enddo
+    enddo
+    if(c%step==1.and.c%rank==0)write(*,*)'EARTH128_REFERENCE_SCATTER applied'
++   if(c%step==1.and.c%rank==0.and.c%packed_reference_only)write(*,*)'EARTH128_PACKED_REFERENCE_ONLY applied'
+    return
+   endif
+   do d=1,3
+@@ -1812,10 +1983,12 @@
+   call demand(ios==0,'complete already-computed static-background output')
+   close(u,iostat=ios);call demand(ios==0,'closed static-background provenance output')
+  end subroutine
+- subroutine model_guards(c,q,predictor)
++ subroutine model_guards(c,q,predictor,advance_step,predictor_factor)
+   class(cube_model),intent(inout)::c
+   real(real64),intent(inout)::q(1-ng:,1-ng:,1-ng:,:)
+   logical,optional,intent(in)::predictor
++  integer,optional,intent(in)::advance_step
++  real(real64),optional,intent(in)::predictor_factor
+   logical::positive(8),bounded(8)
+   real(real64)::normal(3),dotn,x(3),donor(8),tick,target_twice(3),ghost(3)
+   integer::st,i,j,k,src,idx(3),n(3),v
+@@ -1827,7 +2000,12 @@
+   if(present(predictor)) then
+    if(predictor) positive(5)=.false.
+   endif
+-  call c%halo%sync(q,st,bounded,positive);call demand(st==0,'primitive halo')
++  if(c%cache_predictor_donors.and.present(advance_step))then
++   call c%halo%sync(q,st,bounded,positive,step=advance_step,predictor_factor=predictor_factor)
++  else
++   call c%halo%sync(q,st,bounded,positive)
++  endif
++  call demand(st==0,'primitive halo')
+   tick=MPI_Wtime()
+   do k=1-ng,n(3)+ng
+    do j=1-ng,n(2)+ng
+@@ -2185,6 +2363,7 @@
+   real(real64),intent(out)::dt,errors(3)
+   real(real64),allocatable::f(:,:,:,:,:),emf(:,:,:,:),bf(:,:,:,:),bp(:,:,:,:),phip(:,:,:,:),change(:,:,:,:)
+   real(real64),allocatable::q0(:,:,:,:),before(:,:,:),audit(:,:,:,:)
++  real(real64),allocatable::hydro_oracle(:,:,:,:,:)
+   real(real64),allocatable::qb(:,:,:),qp(:,:,:),vv(:,:),aa(:,:),tt(:,:,:),bn(:,:),bg(:,:,:),ff(:,:,:),ac(:,:,:)
+   real(real64),allocatable::xyz(:,:,:),length(:,:),frames(:,:,:),areas(:,:,:),normals(:,:,:,:),bb(:,:,:),pp(:,:,:)
+   real(real64),allocatable::background(:,:,:),ee(:,:)
+@@ -2195,11 +2374,13 @@
+ #endif
+   real(real64)::tick_boundary,rotation_emf,edge_a(3),edge_b(3),exact_cost_tick,exact_emf_tick
+   real(real64)::emf_reference(3),projected_reference
++  real(real64)::hydro_transfer_start,hydro_reply_s,hydro_finish_s
+   real(real64)::localdt,tfac,frame(9),v4(3,4),normal(3),edge(3),a0(3),b0(3),p0(3),pm(3),mass,eng,u(3),rho
+   real(real64)::mom(3),magmom(3),b(3),bdot,rb,sound2,scale,jump,wholejump,denom,wind(8),mix,tick,advance_start
+   integer::n(3),d,a,baxis,i,j,k,cvar,ii,jj,kk,idx(3),ed(3),low(3),high(3),st,failure_unit,failure_io,rotation_index
+   character(96)::failure_name
+   n=c%n;advance_start=MPI_Wtime();tick=advance_start
++  hydro_reply_s=0
+   copy_fast=c%sweep_cache_enabled.and.c%mode>=2.and.(all(n==[16,12,12]).or.c%pack_earth128_planes)
+   copy_check=c%step<8.or.iand(c%step,c%step-1)==0
+   exact_cost_tick=MPI_Wtime()
+@@ -2211,7 +2392,7 @@
+   equivalent_cost_s(8)=equivalent_cost_s(8)+MPI_Wtime()-exact_cost_tick
+   call demand(.not.c%sweep_cache_enabled.or.c%sweep_cache_ready,'immutable sweep cache initialized')
+   exact_cost_tick=MPI_Wtime()
+-  call c%guards(c%q)
++  call c%guards(c%q,advance_step=c%step)
+   equivalent_cost_s(1)=equivalent_cost_s(1)+MPI_Wtime()-exact_cost_tick
+   c%phase_seconds(1)=c%phase_seconds(1)+MPI_Wtime()-tick;tick=MPI_Wtime()
+   localdt=native_cfl(c%q(1:n(1),1:n(2),1:n(3),:),n,ca,c%background_quad(2,:,:,:,3))
+@@ -2222,14 +2403,14 @@
+   tfac=0;if(c%dt_old>0) tfac=.5_real64*dt/c%dt_old
+   q0=c%q;c%pred=(1+tfac)*c%q-tfac*c%history
+   exact_cost_tick=MPI_Wtime()
+-  call c%guards(c%pred,predictor=.true.)
++  call c%guards(c%pred,predictor=.true.,advance_step=c%step,predictor_factor=tfac)
+   equivalent_cost_s(2)=equivalent_cost_s(2)+MPI_Wtime()-exact_cost_tick
+   phip=(1+tfac)*c%phi-tfac*c%phi_history
+   exact_cost_tick=MPI_Wtime()
+   call c%face_guards(c%q,c%phi,bf);call c%face_guards(c%pred,phip,bp,predictor_factor=tfac)
+   equivalent_cost_s(3)=equivalent_cost_s(3)+MPI_Wtime()-exact_cost_tick
+   exact_cost_tick=MPI_Wtime()
+-  call update_hydro_time_reference(c)
++  call update_hydro_time_reference(c,c%time+dt)
+   equivalent_cost_s(4)=equivalent_cost_s(4)+MPI_Wtime()-exact_cost_tick
+   c%phase_seconds(1)=c%phase_seconds(1)+MPI_Wtime()-tick;tick=MPI_Wtime()
+   call c%fluxes%exchange_base(ng,c%q,c%hydro_base_reference,st)
+@@ -2269,7 +2450,7 @@
+      do ii=1,n(d)+1
+       idx(d)=ii;ed=idx;ed(d)=ed(d)-1
+       bn(ii,jj)=bp(idx(1),idx(2),idx(3),d) &
+-       -(yy_hydro_full_quad(1,ed(1),ed(2),ed(3),d)-c%background_quad(1,ed(1),ed(2),ed(3),d))
++       -(direct_quad_values(1,ed(1),ed(2),ed(3),d)-c%background_quad(1,ed(1),ed(2),ed(3),d))
+       if(.not.c%sweep_cache_enabled) then
+        normal=c%area(:,idx(1),idx(2),idx(3),d);aa(ii,jj)=norm2(normal)
+        call frame_from_normal(normal,frame);tt(ii,jj,:)=frame
+@@ -2291,7 +2472,7 @@
+      do ii=1,n(d)+1
+       idx(d)=ii-1;f(idx(1),idx(2),idx(3),d,:)=ff(ii,jj,:)
+       f(idx(1),idx(2),idx(3),d,6:8)=f(idx(1),idx(2),idx(3),d,6:8)+ &
+-       yy_background_pressure_correction(:,idx(1),idx(2),idx(3),d)
++       direct_quad_values(9:11,idx(1),idx(2),idx(3),d)
+      enddo
+     enddo
+    enddo
+@@ -2304,11 +2485,16 @@
+    st=yy_flux_trap(n(1),n(2),n(3),f)
+    call demand(st==0,'released inner outward mass energy flux boundary')
+   endif
+-  call c%fluxes%sync_fields(f,st);call demand(st==0,'shared hydro face fluxes')
+-  allocate(change(n(1),n(2),n(3),8))
+-  do cvar=1,8
+-   change(:,:,:,cvar)=-cube_divergence(f(:,:,:,:,cvar),n)
+-  enddo
++  if(c%overlap_hydro_flux)then
++   if(c%step==0) hydro_oracle=f
++   call c%fluxes%post_fields(f,st);call demand(st==0,'post shared HYDRO fluxes before BFIELD')
++  else
++   call c%fluxes%sync_fields(f,st);call demand(st==0,'shared hydro face fluxes')
++   allocate(change(n(1),n(2),n(3),8))
++   do cvar=1,8
++    change(:,:,:,cvar)=-cube_divergence(f(:,:,:,:,cvar),n)
++   enddo
++  endif
+   before=cube_divergence(c%phi,n)
+   c%phase_seconds(3)=c%phase_seconds(3)+MPI_Wtime()-tick;tick=MPI_Wtime()
+   exact_emf_tick=MPI_Wtime()
+@@ -2424,8 +2610,13 @@
+    deallocate(qb,qp,bb,pp,ee)
+    if(.not.c%sweep_cache_enabled) deallocate(xyz,areas,normals,background,length,frames)
+    if(c%sweep_cache_enabled.and.c%mode>=2) deallocate(background)
++   if(c%overlap_hydro_flux.and.d==1)then
++    hydro_transfer_start=MPI_Wtime()
++    call c%fluxes%return_fields(st);call demand(st==0,'post reconciled HYDRO replies during BFIELD')
++    hydro_reply_s=MPI_Wtime()-hydro_transfer_start
++   endif
+   enddo
+-  equivalent_cost_s(6)=equivalent_cost_s(6)+MPI_Wtime()-exact_emf_tick
++  equivalent_cost_s(6)=equivalent_cost_s(6)+MPI_Wtime()-exact_emf_tick-hydro_reply_s
+   tick_boundary=MPI_Wtime()
+   call kaiju_outer_emf(c,c%q,dt,emf)
+   c%outer_seconds(2)=c%outer_seconds(2)+MPI_Wtime()-tick_boundary
+@@ -2467,7 +2658,22 @@
+   endif
+   equivalent_cost_s(7)=equivalent_cost_s(7)+MPI_Wtime()-exact_emf_tick
+   call c%edges%sync(emf,st);call demand(st==0,'shared native edge EMFs')
+-  c%phase_seconds(4)=c%phase_seconds(4)+MPI_Wtime()-tick;tick=MPI_Wtime()
++  c%phase_seconds(4)=c%phase_seconds(4)+MPI_Wtime()-tick-hydro_reply_s;tick=MPI_Wtime()
++  if(c%overlap_hydro_flux)then
++   call c%fluxes%finish_fields(f,st);call demand(st==0,'finish HYDRO fluxes after BFIELD')
++   if(allocated(hydro_oracle))then
++    call c%fluxes%sync_fields(hydro_oracle,st);call demand(st==0,'blocking HYDRO flux witness')
++    call demand(all(transfer(f,[0_int64],size(f))==transfer(hydro_oracle,[0_int64],size(f))), &
++     'overlapped HYDRO flux word agreement')
++    write(*,*)'EARTH128_HYDRO_BFIELD_OVERLAP word check rank=',c%rank
++   endif
++   allocate(change(n(1),n(2),n(3),8))
++   do cvar=1,8
++    change(:,:,:,cvar)=-cube_divergence(f(:,:,:,:,cvar),n)
++   enddo
++   hydro_finish_s=MPI_Wtime()-tick;tick=MPI_Wtime()
++   c%phase_seconds(3)=c%phase_seconds(3)+hydro_reply_s+hydro_finish_s
++  endif
+   c%phi_history=c%phi
+   call native_ct(c%phi,emf,n,dt)
+   ! Original MHD_HACK accumulator -> primitive/Boris algebra, same order and
+@@ -2699,6 +2905,7 @@
+   class(cube_model),intent(inout)::c
+   real(real64),intent(inout)::buffer(:)
+   integer::n(3),cells,p
++  call c%halo%clear_predictor_history()
+   n=c%n;cells=product(n);c%q=0;c%history=0
+   ! Valid temporary ghost placeholders; both full halos are rebuilt below.
+   c%q(:,:,:,1)=c%sw(1);c%q(:,:,:,5)=c%sw(5)
+@@ -2989,6 +3196,7 @@
+   call demand(all(n==c%n).and.all(global==c%layout%global).and.all(first==c%layout%first) &
+     .and.face==c%layout%face.and.ranks==c%ranks,'checkpoint layout mismatch')
+   call demand(mode==c%mode.and.rp==c%rp.and.moment==c%moment.and.all(sw==c%sw),'checkpoint physics mismatch')
++  call c%halo%clear_predictor_history()
+   read(u,iostat=st) c%q,c%history,c%phi,c%phi_history
+   call demand(st==0,'checkpoint state complete')
+ #ifdef LFM_CUBE_NATIVE_MI
+--- a/event128/compiled/lfm_cube_ionosphere.f90
++++ b/event128/compiled/lfm_cube_ionosphere.f90
+@@ -113,6 +113,9 @@
+   integer::local,st,u,dims(3),i,j,k,d,n,colour,split,ntiles,t,descriptor(5),f,j0,k0,njloc,nkloc,comm_ranks
+   integer,allocatable::coverage(:,:,:)
+   real(real64),allocatable::packed(:)
++  logical::parallel_setup
++  character(1)::setting
++  real(real64)::sampler_started,vertex_started
+   h%comm=comm;h%layout=layout;h%nang=layout%global(2)
+   call MPI_Comm_rank(comm,h%rank,st)
+   call MPI_Comm_size(comm,comm_ranks,st)
+@@ -198,11 +201,31 @@
+     h%azimuth(k)=h%azimuth(k)+2*acos(-1._real64)
+    enddo
+   enddo
+-  local=0
+-  if(h%rank==0) call build_sampler(h,m,local)
+-  call MPI_Bcast(local,1,MPI_INTEGER,0,comm,st);status=abs(local);if(status/=0) return
+-  call build_wall_vertices(h,m,local)
++  parallel_setup=.false.
++  if(h%rank==0)then
++   call get_environment_variable('CUBE_EARTH128_MI_PARALLEL_SETUP',setting,status=local)
++   parallel_setup=local==0.and.setting=='1'
++  endif
++  call MPI_Bcast(parallel_setup,1,MPI_LOGICAL,0,comm,st)
++  if(st/=MPI_SUCCESS)then
++   status=99;return
++  endif
++  sampler_started=MPI_Wtime()
++  if(parallel_setup)then
++   call distributed_sampler(h,m,comm_ranks,status)
++  else
++   local=0
++   if(h%rank==0)call build_sampler(h,m,local)
++   call MPI_Bcast(local,1,MPI_INTEGER,0,comm,st)
++   status=abs(local)
++   if(st/=MPI_SUCCESS)status=99
++  endif
++  if(status/=0)return
++  vertex_started=MPI_Wtime()
++  call build_wall_vertices(h,m,local,parallel_setup)
+   call collective_status(comm,local,status);if(status/=0) return
++  if(h%rank==0)write(*,'(a,1x,l1,2(1x,f12.6))') 'EARTH128_MI_SETUP mode/sampler/vertices', &
++    parallel_setup,vertex_started-sampler_started,MPI_Wtime()-vertex_started
+   call configure_return_domain(h,m,status);if(status/=0) return
+   if(h%rank==0) then
+    allocate(packed(3*4*capj*(nk+1)));n=0
+@@ -230,25 +253,80 @@
+   class(cube_ionosphere),intent(inout)::h
+   type(cube_meridian),intent(in)::m
+   integer,intent(out)::status
++  integer,parameter::total=nc*nj*nk
++  real(real64)::maxima(2)
++  allocate(h%donor(4,27,total),h%weight(27,total))
++  call sampler_range(m,h%nang,h%reference_xyz,1,total,h%donor,h%weight,maxima,status)
++  h%maximum_moment_residual=maxima(1)
++  h%maximum_weight_norm=maxima(2)
++ end subroutine
++
++ subroutine distributed_sampler(h,m,peers,status)
++  class(cube_ionosphere),intent(inout)::h
++  type(cube_meridian),intent(in)::m
++  integer,intent(in)::peers
++  integer,intent(out)::status
++  integer,parameter::total=nc*nj*nk
++  integer::rank,first,last,r,local,st
++  integer::counts(peers),offsets(peers)
++  integer,allocatable::donors(:,:,:)
++  real(real64),allocatable::weights(:,:)
++  real(real64)::maxima(2),global_maxima(2)
++  rank=h%rank
++  do r=1,peers
++   offsets(r)=int(int(r-1,int64)*total/peers)
++   counts(r)=int(int(r,int64)*total/peers)-offsets(r)
++  enddo
++  first=offsets(rank+1)+1;last=offsets(rank+1)+counts(rank+1)
++  allocate(donors(4,27,counts(rank+1)),weights(27,counts(rank+1)))
++  call sampler_range(m,h%nang,h%reference_xyz,first,last,donors,weights,maxima,local)
++  call collective_status(h%comm,local,status);if(status/=0)return
++  if(rank==0)then
++   allocate(h%donor(4,27,total),h%weight(27,total))
++  else
++   allocate(h%donor(4,27,0),h%weight(27,0))
++  endif
++  call MPI_Gatherv(donors,size(donors),MPI_INTEGER,h%donor,108*counts,108*offsets,MPI_INTEGER,0,h%comm,st)
++  local=0;if(st/=MPI_SUCCESS)local=99
++  call collective_status(h%comm,local,status);if(status/=0)return
++  call MPI_Gatherv(weights,size(weights),MPI_DOUBLE_PRECISION,h%weight,27*counts,27*offsets, &
++   MPI_DOUBLE_PRECISION,0,h%comm,st)
++  local=0;if(st/=MPI_SUCCESS)local=99
++  call collective_status(h%comm,local,status);if(status/=0)return
++  call MPI_Allreduce(maxima,global_maxima,2,MPI_DOUBLE_PRECISION,MPI_MAX,h%comm,st)
++  if(st/=MPI_SUCCESS)then
++   status=99;return
++  endif
++  h%maximum_moment_residual=global_maxima(1)
++  h%maximum_weight_norm=global_maxima(2)
++  if(rank==0)write(*,*)'EARTH128_MI_DISTRIBUTED_SAMPLER peers/targets=',peers,total
++ end subroutine
++
++ subroutine sampler_range(m,nang,xyz,first,last,donors,weights,maxima,status)
++  type(cube_meridian),intent(in)::m
++  integer,intent(in)::nang,first,last
++  real(real64),intent(in)::xyz(:,:,:,:)
++  integer,intent(out)::donors(:,:,:),status
++  real(real64),intent(out)::weights(:,:),maxima(2)
+   real(real64)::v(3,0:1,0:1,0:1),rv(3,0:1,0:1,0:1),centre(3),cov(3,3),volume
+   real(real64)::targetcentre(3),targetcov(3,3),a,b,t,direction(3),delta(3,3),transform(3,3)
+   real(real64)::origin(3),matrix(27,10),target(10),w(27),residual
+   integer::i,j,k,q,f,idx(3),start(3),ii,jj,kk,z,st,c
+-  status=1;allocate(h%donor(4,27,nc*nj*nk),h%weight(27,nc*nj*nk));q=0
+-  do k=1,nk
+-   do j=1,nj
+-    do i=1,nc
+-     q=q+1
++  status=1;maxima=0
++  do q=first,last
++   i=mod(q-1,nc)+1
++   j=mod((q-1)/nc,nj)+1
++   k=(q-1)/(nc*nj)+1
+      do c=0,7
+-      rv(:,mod(c,2),mod(c/2,2),c/4)=h%reference_xyz(:,i+mod(c,2),j+mod(c/2,2),k+c/4)
++      rv(:,mod(c,2),mod(c/2,2),c/4)=xyz(:,i+mod(c,2),j+mod(c/2,2),k+c/4)
+      enddo
+      call cube_cell_statistics(rv,targetcentre,targetcov,volume,st);if(st/=0) return
+      call m%reference(targetcentre,t,direction,st);if(st/=0) return
+      call cube_inverse(direction,f,a,b,st);if(st/=0) return
+-     idx=[int(floor(t*m%ni))+1,int(floor((a/(acos(-1._real64)/4)+1)*h%nang/2))+1, &
+-      int(floor((b/(acos(-1._real64)/4)+1)*h%nang/2))+1]
+-     idx=max(1,min([nc,h%nang,h%nang],idx));start=max(1,min([nc-2,h%nang-2,h%nang-2],idx-1))
+-     call m%cell_vertices(f,h%nang,idx,v,st);if(st/=0) return
++     idx=[int(floor(t*m%ni))+1,int(floor((a/(acos(-1._real64)/4)+1)*nang/2))+1, &
++      int(floor((b/(acos(-1._real64)/4)+1)*nang/2))+1]
++     idx=max(1,min([nc,nang,nang],idx));start=max(1,min([nc-2,nang-2,nang-2],idx-1))
++     call m%cell_vertices(f,nang,idx,v,st);if(st/=0) return
+      delta(:,1)=sum(sum(v(:,1,:,:)-v(:,0,:,:),dim=3),dim=2)/4
+      delta(:,2)=sum(sum(v(:,:,1,:)-v(:,:,0,:),dim=3),dim=2)/4
+      delta(:,3)=sum(sum(v(:,:,:,1)-v(:,:,:,0),dim=3),dim=2)/4
+@@ -257,8 +335,8 @@
+      do kk=0,2
+       do jj=0,2
+        do ii=0,2
+-        z=z+1;h%donor(:,z,q)=[f,start+[ii,jj,kk]]
+-        call m%cell_vertices(f,h%nang,start+[ii,jj,kk],v,st);if(st/=0) return
++        z=z+1;donors(:,z,q-first+1)=[f,start+[ii,jj,kk]]
++        call m%cell_vertices(f,nang,start+[ii,jj,kk],v,st);if(st/=0) return
+         call cube_cell_statistics(v,centre,cov,volume,st);if(st/=0) return
+         matrix(z,:)=cube_polynomial_moments(centre,cov,origin,transform)
+        enddo
+@@ -266,11 +344,9 @@
+      enddo
+      target=cube_polynomial_moments(targetcentre,targetcov,origin,transform)
+      call polynomial_weights(matrix,target,w,residual,st);if(st/=0) return
+-     h%weight(:,q)=w
+-     h%maximum_moment_residual=max(h%maximum_moment_residual,residual)
+-     h%maximum_weight_norm=max(h%maximum_weight_norm,sum(abs(w)))
+-    enddo
+-   enddo
++     weights(:,q-first+1)=w
++     maxima(1)=max(maxima(1),residual)
++     maxima(2)=max(maxima(2),sum(abs(w)))
+   enddo
+   status=0
+  end subroutine
+@@ -314,30 +390,50 @@
+   call yy_boundary_volume_domain(-global_bounds(1),global_bounds(2),rion,local)
+   call collective_status(h%comm,local,status)
+  end subroutine
+- subroutine build_wall_vertices(h,m,status)
++ subroutine build_wall_vertices(h,m,status,direct)
+   class(cube_ionosphere),intent(inout)::h
+   type(cube_meridian),intent(in)::m
+   integer,intent(out)::status
++  logical,intent(in)::direct
+   integer(int64),allocatable::keys(:,:)
++  integer,allocatable::key_to_index(:,:,:)
+   integer(int64)::key(4)
+-  integer::f,j,k,l,found,st,capacity
++  integer::f,j,k,l,found,st,capacity,ix(3)
+   real(real64)::x(3),error
+   status=1;capacity=6*(h%nang+1)**2
+-  allocate(h%vertex(0:h%nang,0:h%nang,0:5),keys(4,capacity),h%wall_xyz(3,capacity))
++  allocate(h%vertex(0:h%nang,0:h%nang,0:5),h%wall_xyz(3,capacity))
++  if(direct)then
++   allocate(key_to_index(0:h%nang,0:h%nang,0:h%nang))
++   key_to_index=0
++  else
++   allocate(keys(4,capacity))
++  endif
+   h%nunique=0
+   do f=0,5
+    do k=0,h%nang
+     do j=0,h%nang
+      call cube_vertex_key(f,h%layout%global,[0,j,k],key,st);if(st/=0) return
+      call m%point(f,h%nang,[0,j,k],x,st);if(st/=0) return
+-     found=0
+-     do l=1,h%nunique
+-      if(all(keys(:,l)==key)) then
+-       found=l;exit
+-      endif
+-     enddo
++     if(direct)then
++      ! A wall key has radial index zero and Cartesian coordinates in steps of two.
++      if(key(1)/=0.or.any(abs(key(2:))>h%nang).or.any(mod(key(2:)+h%nang,2_int64)/=0))return
++      ix=int((key(2:)+h%nang)/2_int64)
++      found=key_to_index(ix(1),ix(2),ix(3))
++     else
++      found=0
++      do l=1,h%nunique
++       if(all(keys(:,l)==key))then
++        found=l;exit
++       endif
++      enddo
++     endif
+      if(found==0) then
+-      h%nunique=h%nunique+1;found=h%nunique;keys(:,found)=key;h%wall_xyz(:,found)=x
++      h%nunique=h%nunique+1;found=h%nunique;h%wall_xyz(:,found)=x
++      if(direct)then
++       key_to_index(ix(1),ix(2),ix(3))=found
++      else
++       keys(:,found)=key
++      endif
+      else
+       error=norm2(x-h%wall_xyz(:,found))/max(1._real64,norm2(x))
+       h%maximum_duplicate_point_error=max(h%maximum_duplicate_point_error,error)
+--- a/event128/compiled/reference_scatter.c
++++ b/event128/compiled/reference_scatter.c
+@@ -17,3 +17,16 @@
+             pressure[3*site+component] = values[8+component];
+     }
+ }
++
++void cube_yy_scatter_quadrature_plane(int points, const int *restrict sites,
++    const double *restrict floor, const double *restrict raw, double *restrict plane)
++{
++    for (int row = 0; row < points; ++row) {
++        const double *values = raw + 11 * (size_t)sites[row];
++        const double denominator = values[0] + floor[row];
++        for (int component = 0; component < 5; ++component)
++            plane[(size_t)component * points + row] = values[component];
++        for (int component = 5; component < 8; ++component)
++            plane[(size_t)component * points + row] = values[component] / denominator;
++    }
++}
+--- a/event128/compiled/reference_taylor.c
++++ b/event128/compiled/reference_taylor.c
+@@ -14,6 +14,16 @@
+ static const double half_interval = 16.;
+ 
+ 
++/* A pair must leave the same anchor selected as two single calls.
++ * A boundary epoch can still use the preceding anchor. */
++int reference_pair_in_window(double time, double next)
++{
++    const double interval = 2 * half_interval;
++    return isfinite(time) && isfinite(next) && next > time &&
++           fmod(time, interval) != 0.0 &&
++           floor(time / interval) == floor(next / interval);
++}
++
+ struct taylor_bank {
+     double anchor;
+     double *coefficient;
+--- a/event128/inherited/yy_ct_provider/tagged_harmonic_body.inc
++++ b/event128/inherited/yy_ct_provider/tagged_harmonic_body.inc
+@@ -99,9 +99,23 @@
+     const int degree = ct_degree;
+     const int last_order = m0_only ? 0 : degree;
+     double order_cos[SH_N_MAX + 1], order_sin[SH_N_MAX + 1];
+-    for (int m = 0; m <= last_order; ++m) {
+-        order_cos[m] = cos(m * phi_eff);
+-        order_sin[m] = sin(m * phi_eff);
++    if (use_recurrence) {
++        order_cos[0] = 1.0;
++        order_sin[0] = sin(0.0 * phi_eff);
++        if (last_order > 0) {
++            const double c = cos(phi_eff), s = sin(phi_eff);
++            order_cos[1] = c;
++            order_sin[1] = s;
++            for (int m = 2; m <= last_order; ++m) {
++                order_cos[m] = order_cos[m-1] * c - order_sin[m-1] * s;
++                order_sin[m] = order_sin[m-1] * c + order_cos[m-1] * s;
++            }
++        }
++    } else {
++        for (int m = 0; m <= last_order; ++m) {
++            order_cos[m] = cos(m * phi_eff);
++            order_sin[m] = sin(m * phi_eff);
++        }
+     }
+ 
+     for (int n = 1; n <= degree; n++) {
+--- a/event128/inherited/yy_ct_provider/yy_ct_provider.c
++++ b/event128/inherited/yy_ct_provider/yy_ct_provider.c
+@@ -11,6 +11,10 @@
+ Norm_t cube_yy_ct_norm_config;
+ MI_config_t cube_yy_ct_mi_config;
+ static int configured;
++static int use_recurrence;
++
++/* Face assembly selects this before its batch and restores the scalar order afterward. */
++void cube_yy_ct_face_recurrence(int enabled) { use_recurrence = enabled; }
+ 
+ #include "tagged_harmonic_body.inc"
+ #include "tagged_cubic_taper.inc"
+--- a/event128/native/lfm_cube_contracts/lfm_cube_mpi.f90
++++ b/event128/native/lfm_cube_contracts/lfm_cube_mpi.f90
+@@ -25,6 +25,8 @@
+     integer,allocatable :: sc(:),rc(:),sd(:),rd(:)
+     integer,allocatable :: scv(:),rcv(:),sdv(:),rdv(:)
+     real(real64),allocatable :: send(:),recv(:),reply(:),back(:)
++    integer,private :: field_stage=0,field_message_count=0
++    type(MPI_Request),allocatable,private :: field_requests(:)
+     ! Derived topology only: actual cell across each conforming patch face.
+     ! These references are not point-sampled ghosts or checkpoint state.
+     logical,allocatable :: cell_pair_mask(:)
+@@ -33,6 +35,9 @@
+     procedure :: init => shared_init
+     procedure :: sync => shared_sync
+     procedure :: sync_fields => shared_sync_fields
++    procedure :: post_fields => shared_post_fields
++    procedure :: return_fields => shared_return_fields
++    procedure :: finish_fields => shared_finish_fields
+     procedure :: prepare_cell_pairs => shared_prepare_cell_pairs
+     procedure :: exchange_base => shared_exchange_base
+     procedure :: close => shared_close
+@@ -43,6 +48,8 @@
+     type(MPI_Comm) :: comm=MPI_COMM_NULL
+     type(cube_layout) :: layout
+     logical,private :: ordered=.false.
++    integer,private :: current_sample_step=-1,previous_sample_step=-1,predictor_reuses=0
++    real(real64),allocatable,private :: current_samples(:,:),previous_samples(:,:)
+     integer,private :: ordered_calls=0
+     real(real64),allocatable,private :: ordered_values(:,:)
+     integer :: ng=0,nvars=0,targets=0,donors=0,received=0
+@@ -54,6 +61,7 @@
+   contains
+     procedure :: init => halo_init
+     procedure :: sync => halo_sync
++    procedure :: clear_predictor_history
+     procedure :: close => halo_close
+   end type
+   interface
+@@ -297,12 +305,16 @@
+     status=0
+   end subroutine
+ 
+-  subroutine halo_sync(p,values,status,bounded,positive,limited)
++  subroutine halo_sync(p,values,status,bounded,positive,limited,step,predictor_factor)
+     class(cube_halo_plan),intent(inout),target::p
+     real(real64),intent(inout)::values(1-p%ng:,1-p%ng:,1-p%ng:,:)
+     integer,intent(out)::status
+     logical,optional,intent(in)::bounded(:),positive(:)
+     integer,optional,intent(out)::limited
++    integer,optional,intent(in)::step
++    real(real64),optional,intent(in)::predictor_factor
++    real(real64),allocatable::available_samples(:,:)
++    logical::reuse_predictor,check_predictor
+     integer::i,j,k,h,z,st,idx(3),d,count
+     real(real64),pointer,contiguous,asynchronous::samples_buffer(:)
+     logical::need_lo(p%nvars),need_hi(p%nvars)
+@@ -327,28 +339,55 @@
+     if(present(bounded)) then
+       need_lo=need_lo.or.bounded;need_hi=bounded
+     endif
+-    do i=1,p%received
+-      idx=p%local_donor(:,i)
+-      do z=1,p%nvars
+-        p%send(p%nvars*(i-1)+z)=values(idx(1),idx(2),idx(3),z)
+-      enddo
+-    enddo
+-    p%profile_seconds(1)=p%profile_seconds(1)+MPI_Wtime()-tick;tick=MPI_Wtime()
+-    if(p%ordered)then
+-      samples_buffer(1:p%nvars*p%donors)=>p%samples
+-      call sparse_values(p%comm,p%scv,p%rcv,p%sdv,p%rdv,p%send,samples_buffer,.true.,st)
+-    else
+-      call sparse_values(p%comm,p%scv,p%rcv,p%sdv,p%rdv,p%send,p%recv,.true.,st)
++
++    reuse_predictor=.false.;check_predictor=.false.
++    if(present(predictor_factor))then
++      if(.not.present(step)) return
++      reuse_predictor=p%current_sample_step==step.and.p%previous_sample_step>=0.and.p%previous_sample_step==step-1
++      check_predictor=reuse_predictor.and.(step<8.or.iand(step,step-1)==0)
+     endif
+-    p%profile_seconds(2)=p%profile_seconds(2)+MPI_Wtime()-tick;tick=MPI_Wtime()
+-    if(st/=0) return
+-    if(.not.p%ordered)then
+-      do i=1,p%donors
+-        j=p%permutation(i)
+-        p%samples(:,j)=p%recv(p%nvars*(i-1)+1:p%nvars*i)
++    if(.not.reuse_predictor.or.check_predictor)then
++      do i=1,p%received
++        idx=p%local_donor(:,i)
++        do z=1,p%nvars
++          p%send(p%nvars*(i-1)+z)=values(idx(1),idx(2),idx(3),z)
++        enddo
+       enddo
++      p%profile_seconds(1)=p%profile_seconds(1)+MPI_Wtime()-tick;tick=MPI_Wtime()
++      if(p%ordered)then
++        samples_buffer(1:p%nvars*p%donors)=>p%samples
++        call sparse_values(p%comm,p%scv,p%rcv,p%sdv,p%rdv,p%send,samples_buffer,.true.,st)
++      else
++        call sparse_values(p%comm,p%scv,p%rcv,p%sdv,p%rdv,p%send,p%recv,.true.,st)
++      endif
++      p%profile_seconds(2)=p%profile_seconds(2)+MPI_Wtime()-tick;tick=MPI_Wtime()
++      if(st/=0) return
++      if(.not.p%ordered)then
++        do i=1,p%donors
++          j=p%permutation(i)
++          p%samples(:,j)=p%recv(p%nvars*(i-1)+1:p%nvars*i)
++        enddo
++      endif
++      p%profile_seconds(3)=p%profile_seconds(3)+MPI_Wtime()-tick;tick=MPI_Wtime()
++
++    endif
++    if(reuse_predictor)then
++      if(check_predictor)then
++        allocate(available_samples,source=p%samples)
++      endif
++      ! Match the parent predictor before interpolation and positivity checks.
++      p%samples=(1+predictor_factor)*p%current_samples-predictor_factor*p%previous_samples
++      if(check_predictor)then
++        if(any(transfer(p%samples,[0_int64],size(p%samples))/= &
++               transfer(available_samples,[0_int64],size(available_samples)))) return
++      else
++        p%predictor_reuses=p%predictor_reuses+1
++        if(p%predictor_reuses==1)then
++          call MPI_Comm_rank(p%comm,rank,st)
++          write(*,*) 'EARTH128_PREDICTOR_HISTORY reused donor state rank/step=',rank,step
++        endif
++      endif
+     endif
+-    p%profile_seconds(3)=p%profile_seconds(3)+MPI_Wtime()-tick;tick=MPI_Wtime()
+     if(.not.all(ieee_is_finite(p%samples))) return
+     ! Unique donors are exactly the union of all target stencils. Check
+     ! positive channels once; retain the original stencil MIN only where
+@@ -443,9 +482,29 @@
+       write(*,*)'ORDERED_HALO_ACTUAL_WORD_PASS rank/call/targets=',rank,p%ordered_calls,p%targets
+     endif
+     p%profile_seconds(4)=p%profile_seconds(4)+MPI_Wtime()-tick
++
++    if(present(step))then
++      if(.not.present(predictor_factor))then
++        ! Rotate whole receive allocations so the preceding base state survives
++        ! unrelated halo calls without a per-step copy.
++        call move_alloc(p%previous_samples,available_samples)
++        call move_alloc(p%current_samples,p%previous_samples)
++        call move_alloc(p%samples,p%current_samples)
++        if(.not.allocated(available_samples)) allocate(available_samples(p%nvars,p%donors))
++        call move_alloc(available_samples,p%samples)
++        p%previous_sample_step=p%current_sample_step
++        p%current_sample_step=step
++      endif
++    endif
+     if(present(limited)) limited=count
+     status=0
+   end subroutine
++  subroutine clear_predictor_history(p)
++    class(cube_halo_plan),intent(inout)::p
++    p%current_sample_step=-1
++    p%previous_sample_step=-1
++  end subroutine
++
+   subroutine halo_close(p)
+     class(cube_halo_plan),intent(inout)::p
+     integer::st
+@@ -679,7 +738,21 @@
+     logical,intent(in)::reverse
+     integer,intent(out)::status
+     type(MPI_Request)::requests(2*size(sc))
+-    integer::q,count,st,tag
++    integer::count,st
++    call sparse_post(comm,sc,rc,sd,rd,send,recv,reverse,requests,count)
++    call MPI_Waitall(count,requests,MPI_STATUSES_IGNORE,st)
++    status=merge(0,1,st==MPI_SUCCESS)
++  end subroutine
++
++  subroutine sparse_post(comm,sc,rc,sd,rd,send,recv,reverse,requests,count)
++    type(MPI_Comm),intent(in)::comm
++    integer,intent(in)::sc(:),rc(:),sd(:),rd(:)
++    real(real64),contiguous,intent(in),asynchronous::send(:)
++    real(real64),contiguous,intent(out),asynchronous::recv(:)
++    logical,intent(in)::reverse
++    type(MPI_Request),intent(out)::requests(:)
++    integer,intent(out)::count
++    integer::q,st,tag
+     count=0;tag=111
+     if(reverse) tag=112
+     do q=1,size(sc)
+@@ -706,8 +779,6 @@
+       endif
+       if(st/=MPI_SUCCESS) error stop 'cube MPI_Isend'
+     enddo
+-    call MPI_Waitall(count,requests,MPI_STATUSES_IGNORE,st)
+-    status=merge(0,1,st==MPI_SUCCESS)
+   end subroutine
+   subroutine shared_sync(p,values,status,max_jump)
+     class(cube_shared_plan),intent(inout)::p
+@@ -767,6 +838,92 @@
+     enddo
+     status=0
+   end subroutine
++  subroutine shared_pack_fields(p,values)
++    class(cube_shared_plan),intent(inout)::p
++    real(real64),intent(in)::values(0:,0:,0:,:,:)
++    integer::i,j,q(4),offset,c
++    do i=1,p%entries
++      j=p%permutation(i);q=p%index(:,j);offset=p%components*(i-1)
++      do c=1,p%components
++        p%send(offset+c)=p%orientation(j)*values(q(1),q(2),q(3),q(4),c)
++      enddo
++    enddo
++  end subroutine
++
++  subroutine shared_reconcile_fields(p,jump)
++    class(cube_shared_plan),intent(inout)::p
++    real(real64),optional,intent(out)::jump(:)
++    integer::i,c,offset,source,other
++    if(present(jump)) jump=0
++    do i=1,p%received
++      offset=p%components*(i-1);source=p%components*(p%leader(i)-1)
++      other=p%components*(p%partner(i)-1)
++      do c=1,p%components
++        p%reply(offset+c)=p%recv(source+c)
++        if(other/=source) p%reply(offset+c)=.5_real64*(p%recv(source+c)+p%recv(other+c))
++        if(present(jump)) jump(c)=max(jump(c),abs(p%reply(offset+c)-p%recv(offset+c)))
++      enddo
++    enddo
++  end subroutine
++
++  subroutine shared_install_fields(p,values)
++    class(cube_shared_plan),intent(in)::p
++    real(real64),intent(inout)::values(0:,0:,0:,:,:)
++    integer::i,j,q(4),offset,c
++    do i=1,p%entries
++      j=p%permutation(i);q=p%index(:,j);offset=p%components*(i-1)
++      do c=1,p%components
++        values(q(1),q(2),q(3),q(4),c)=p%orientation(j)*p%back(offset+c)
++      enddo
++    enddo
++  end subroutine
++
++  subroutine shared_post_fields(p,values,status)
++    class(cube_shared_plan),intent(inout),target::p
++    real(real64),intent(in)::values(0:,0:,0:,:,:)
++    integer,intent(out)::status
++    real(real64),pointer,contiguous,asynchronous::outgoing(:),incoming(:)
++    status=1
++    if(p%comm==MPI_COMM_NULL.or.p%field_stage/=0) return
++    if(size(values,4)/=3.or.size(values,5)/=p%components) return
++    if(.not.allocated(p%field_requests))allocate(p%field_requests(2*size(p%scv)))
++    call shared_pack_fields(p,values)
++    outgoing=>p%send;incoming=>p%recv
++    call sparse_post(p%comm,p%scv,p%rcv,p%sdv,p%rdv,outgoing,incoming,.false.,p%field_requests,p%field_message_count)
++    p%field_stage=1
++    status=0
++  end subroutine
++
++  subroutine shared_return_fields(p,status)
++    class(cube_shared_plan),intent(inout),target::p
++    integer,intent(out)::status
++    integer::st
++    real(real64),pointer,contiguous,asynchronous::outgoing(:),incoming(:)
++    status=1
++    if(p%field_stage/=1) return
++    call MPI_Waitall(p%field_message_count,p%field_requests,MPI_STATUSES_IGNORE,st)
++    if(st/=MPI_SUCCESS) return
++    call shared_reconcile_fields(p)
++    outgoing=>p%reply;incoming=>p%back
++    call sparse_post(p%comm,p%scv,p%rcv,p%sdv,p%rdv,outgoing,incoming,.true.,p%field_requests,p%field_message_count)
++    p%field_stage=2
++    status=0
++  end subroutine
++
++  subroutine shared_finish_fields(p,values,status)
++    class(cube_shared_plan),intent(inout)::p
++    real(real64),intent(inout)::values(0:,0:,0:,:,:)
++    integer,intent(out)::status
++    integer::st
++    status=1
++    if(p%field_stage/=2.or.size(values,4)/=3.or.size(values,5)/=p%components) return
++    call MPI_Waitall(p%field_message_count,p%field_requests,MPI_STATUSES_IGNORE,st)
++    if(st/=MPI_SUCCESS) return
++    p%field_stage=0
++    call shared_install_fields(p,values)
++    status=0
++  end subroutine
++
+   subroutine shared_sync_fields(p,values,status,max_jump)
+     ! All Cartesian flux channels share one orientation. Opt-in fluid seams
+     ! use GAMERA-Cube's two-sided average; CT/EMF and same-patch ownership
+@@ -775,44 +932,29 @@
+     real(real64),intent(inout)::values(0:,0:,0:,:,:)
+     integer,intent(out)::status
+     real(real64),optional,intent(out)::max_jump(:)
+-    integer::i,j,q(4),st,c,offset,source,other
++    integer::st
+     real(real64)::jump(p%components)
+     status=1
+-    if(p%comm==MPI_COMM_NULL) return
++    if(p%comm==MPI_COMM_NULL.or.p%field_stage/=0) return
+     if(size(values,4)/=3.or.size(values,5)/=p%components) return
+     if(present(max_jump)) then
+       if(size(max_jump)/=p%components) return
+     endif
+-    do i=1,p%entries
+-      j=p%permutation(i);q=p%index(:,j);offset=p%components*(i-1)
+-      do c=1,p%components
+-        p%send(offset+c)=p%orientation(j)*values(q(1),q(2),q(3),q(4),c)
+-      enddo
+-    enddo
++    call shared_pack_fields(p,values)
+     call sparse_values(p%comm,p%scv,p%rcv,p%sdv,p%rdv,p%send,p%recv,.false.,st)
+     if(st/=0) return
+-    jump=0
+-    do i=1,p%received
+-      offset=p%components*(i-1);source=p%components*(p%leader(i)-1)
+-      other=p%components*(p%partner(i)-1)
+-      do c=1,p%components
+-        p%reply(offset+c)=p%recv(source+c)
+-        if(other/=source) p%reply(offset+c)=.5_real64*(p%recv(source+c)+p%recv(other+c))
+-        if(present(max_jump)) jump(c)=max(jump(c),abs(p%reply(offset+c)-p%recv(offset+c)))
+-      enddo
+-    enddo
++    if(present(max_jump)) then
++      call shared_reconcile_fields(p,jump)
++    else
++      call shared_reconcile_fields(p)
++    endif
+     if(present(max_jump)) then
+       call MPI_Allreduce(jump,max_jump,p%components,MPI_DOUBLE_PRECISION,MPI_MAX,p%comm,st)
+       if(st/=MPI_SUCCESS) return
+     endif
+     call sparse_values(p%comm,p%scv,p%rcv,p%sdv,p%rdv,p%reply,p%back,.true.,st)
+     if(st/=0) return
+-    do i=1,p%entries
+-      j=p%permutation(i);q=p%index(:,j);offset=p%components*(i-1)
+-      do c=1,p%components
+-        values(q(1),q(2),q(3),q(4),c)=p%orientation(j)*p%back(offset+c)
+-      enddo
+-    enddo
++    call shared_install_fields(p,values)
+     status=0
+   end subroutine
+ 
+@@ -900,6 +1042,7 @@
+     class(cube_shared_plan),intent(inout)::p
+     integer::st
+     type(direct_shared_route),pointer::route,previous
++    if(p%field_stage/=0) error stop 'close with shared flux messages pending'
+     route=>direct_routes
+     nullify(previous)
+     do while(associated(route))
+--- a/source/yy_background_pressure_delta/yy_background_pressure_delta.f90
++++ b/source/yy_background_pressure_delta/yy_background_pressure_delta.f90
+@@ -1,6 +1,7 @@
+ subroutine cube_yy_background_pressure_delta(v,face_area_vector,delta_flux)
+  use iso_fortran_env,only:real64
+  use lfm_cube_mesh,only:cube_cross
++ use lfm_cube_yy_background,only:cube_yy_static_background
+  implicit none
+  ! Exact previously qualified geometry correction; only static B0 callbacks bind to IGRF.
+   ! get_face orders its corners around the perimeter: 00,10,11,01.
+@@ -10,7 +11,6 @@
+   real(real64),intent(out)::delta_flux(3)
+   real(real64)::normal(3),de(3),dp(3),dep(3),point(3),da(3),b0(3)
+   real(real64)::eta,psi,weight,pressure,pi4inv
+-  real(real64),external::cube_yy_bxqq0,cube_yy_byqq0,cube_yy_bzqq0
+   real(real64),parameter::node(12)=[ &
+    .1252334085_real64,.3678314989_real64,.5873179542_real64, &
+    .7699026741_real64,.9041172563_real64,.9815606342_real64, &
+@@ -31,8 +31,7 @@
+     psi=(1+node(jg))/2;weight=wt(ig)*wt(jg)/4
+     point=v(:,1)+eta*de+psi*dp+eta*psi*dep
+     da=cube_cross(de+psi*dep,dp+eta*dep)
+-    b0=[cube_yy_bxqq0(point(1),point(2),point(3)), &
+-     cube_yy_byqq0(point(1),point(2),point(3)),cube_yy_bzqq0(point(1),point(2),point(3))]
++    call cube_yy_static_background(point,b0)
+     pressure=dot_product(b0,b0)/2
+     ! Correct only the B0-pressure normal geometry. Original magnetic tension,
+     ! residual/cross-field stress, kinetic diffusion and Boris algebra remain.
+--- a/source/yy_native_g2int/yy_native_g2int.F
++++ b/source/yy_native_g2int/yy_native_g2int.F
+@@ -1,5 +1,6 @@
+       subroutine cube_yy_g2int(fnorm,FPRESS,fx,fy,fz,fnx,fny,fnz,face,
+      $     x0,x1,x2,x3,y0,y1,y2,y3,z0,z1,z2,z3)
++      USE lfm_cube_yy_background,ONLY:cube_yy_static_background
+       SAVE
+ C     This subroutine does Gaussian integration of the function 
+ C
+@@ -8,7 +9,7 @@
+ #ifndef T3E
+       double precision bx,by,bz,bsq
+ #endif
+-      real dx(3),dy(3),dz(3)
++      real dx(3),dy(3),dz(3),field(3)
+       real WT(12),A(12)
+       DATA A/0.1252334085,  0.3678314989,  0.5873179542,
+      $     0.7699026741,  0.9041172563,  0.9815606342,
+@@ -63,9 +64,10 @@
+             xn = 1.e-10*(yeta*zpsi-zeta*ypsi)
+             yn = 1.e-10*(zeta*xpsi-xeta*zpsi)
+             zn = 1.e-10*(xeta*ypsi-xpsi*yeta)
+-            bx = cube_yy_bxqq0(x,y,z)
+-            by = cube_yy_byqq0(x,y,z)
+-            bz = cube_yy_bzqq0(x,y,z)
++            call cube_yy_static_background([x,y,z],field)
++            bx = field(1)
++            by = field(2)
++            bz = field(3)
+ C
+             bdotn = 2.5e9*(xn*bx + yn*by + zn*bz)*wt(i)*wt(j)
+             rnsq = xn*xn+yn*yn+zn*zn

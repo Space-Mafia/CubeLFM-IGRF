@@ -1,0 +1,310 @@
+--- a/event128/compiled/lfm_cube_evolution.f90
++++ b/event128/compiled/lfm_cube_evolution.f90
+@@ -110,6 +110,7 @@
+   logical,private::packed_reference_only=.false.
+   logical,private::cache_predictor_donors=.false.
+   logical,private::overlap_hydro_flux=.false.
++  logical,private::overlap_base_exchange=.false.
+   logical::mi_enabled=.false.
+   real(real64)::mi_cadence=10,mi_next=10
+   integer::mi_updates=0
+@@ -432,6 +433,8 @@
+   c%cache_predictor_donors=st==0.and.trim(trace)=='1'
+   call get_environment_variable('CUBE_EARTH128_HYDRO_BFIELD_OVERLAP',trace,status=st)
+   c%overlap_hydro_flux=st==0.and.trim(trace)=='1'
++  call get_environment_variable('CUBE_EARTH128_BASE_OVERLAP',trace,status=st)
++  c%overlap_base_exchange=st==0.and.trim(trace)=='1'
+   if(c%rank==0) write(*,*) 'INIT_START'
+   call c%m%load(path,st);call demand(st==0,'input meridian')
+   call refinement_resample_meridian(c%m)
+@@ -2364,6 +2367,7 @@
+   real(real64),allocatable::f(:,:,:,:,:),emf(:,:,:,:),bf(:,:,:,:),bp(:,:,:,:),phip(:,:,:,:),change(:,:,:,:)
+   real(real64),allocatable::q0(:,:,:,:),before(:,:,:),audit(:,:,:,:)
+   real(real64),allocatable::hydro_oracle(:,:,:,:,:)
++  real(real64),allocatable::base_oracle(:,:)
+   real(real64),allocatable::qb(:,:,:),qp(:,:,:),vv(:,:),aa(:,:),tt(:,:,:),bn(:,:),bg(:,:,:),ff(:,:,:),ac(:,:,:)
+   real(real64),allocatable::xyz(:,:,:),length(:,:),frames(:,:,:),areas(:,:,:),normals(:,:,:,:),bb(:,:,:),pp(:,:,:)
+   real(real64),allocatable::background(:,:,:),ee(:,:)
+@@ -2394,6 +2398,9 @@
+   exact_cost_tick=MPI_Wtime()
+   call c%guards(c%q,advance_step=c%step)
+   equivalent_cost_s(1)=equivalent_cost_s(1)+MPI_Wtime()-exact_cost_tick
++  if(c%overlap_base_exchange)then
++   call c%fluxes%post_base(ng,c%q,st);call demand(st==0,'post HYDRO base before CFL')
++  endif
+   c%phase_seconds(1)=c%phase_seconds(1)+MPI_Wtime()-tick;tick=MPI_Wtime()
+   localdt=native_cfl(c%q(1:n(1),1:n(2),1:n(3),:),n,ca,c%background_quad(2,:,:,:,3))
+   call MPI_Allreduce(localdt,dt,1,MPI_DOUBLE_PRECISION,MPI_MIN,MPI_COMM_WORLD,st)
+@@ -2409,12 +2416,28 @@
+   exact_cost_tick=MPI_Wtime()
+   call c%face_guards(c%q,c%phi,bf);call c%face_guards(c%pred,phip,bp,predictor_factor=tfac)
+   equivalent_cost_s(3)=equivalent_cost_s(3)+MPI_Wtime()-exact_cost_tick
++  if(c%overlap_base_exchange)then
++   call c%fluxes%return_base(st);call demand(st==0,'post HYDRO base replies before rotating reference')
++  endif
+   exact_cost_tick=MPI_Wtime()
+   call update_hydro_time_reference(c,c%time+dt)
+   equivalent_cost_s(4)=equivalent_cost_s(4)+MPI_Wtime()-exact_cost_tick
+   c%phase_seconds(1)=c%phase_seconds(1)+MPI_Wtime()-tick;tick=MPI_Wtime()
+-  call c%fluxes%exchange_base(ng,c%q,c%hydro_base_reference,st)
+-  call demand(st==0,'finite positive actual adjacent BASE references')
++  if(c%overlap_base_exchange)then
++   call c%fluxes%finish_base(c%hydro_base_reference,st)
++   call demand(st==0,'finish adjacent HYDRO base reference')
++   if(c%step==0)then
++    allocate(base_oracle,mold=c%hydro_base_reference)
++    call c%fluxes%exchange_base(ng,c%q,base_oracle,st)
++    call demand(st==0,'blocking HYDRO base witness')
++    call demand(all(transfer(base_oracle,[0_int64],size(base_oracle))== &
++      transfer(c%hydro_base_reference,[0_int64],size(c%hydro_base_reference))), 'overlapped HYDRO base words')
++    write(*,*)'EARTH128_BASE_OVERLAP word check rank=',c%rank
++   endif
++  else
++   call c%fluxes%exchange_base(ng,c%q,c%hydro_base_reference,st)
++   call demand(st==0,'finite positive actual adjacent BASE references')
++  endif
+   allocate(f(0:n(1),0:n(2),0:n(3),3,8),emf(0:n(1),0:n(2),0:n(3),3));f=0;emf=0
+   do d=1,3
+    a=mod(d,3)+1;baxis=mod(d+1,3)+1
+--- a/event128/native/lfm_cube_contracts/lfm_cube_mpi.f90
++++ b/event128/native/lfm_cube_contracts/lfm_cube_mpi.f90
+@@ -40,6 +40,9 @@
+     procedure :: finish_fields => shared_finish_fields
+     procedure :: prepare_cell_pairs => shared_prepare_cell_pairs
+     procedure :: exchange_base => shared_exchange_base
++    procedure :: post_base => shared_post_base
++    procedure :: return_base => shared_return_base
++    procedure :: finish_base => shared_finish_base
+     procedure :: close => shared_close
+   end type
+   type cube_halo_plan
+@@ -989,19 +992,15 @@
+     status=0
+   end subroutine
+ 
+-  subroutine shared_exchange_base(p,g,q,reference,status)
+-    ! Cartesian primitive states have no flux orientation sign. Exchange
+-    ! only actual active cells; never rotate, average or clip their values.
++  subroutine shared_pack_base(p,g,q,status)
+     class(cube_shared_plan),intent(inout)::p
+     integer,intent(in)::g
+     real(real64),intent(in)::q(1-g:,1-g:,1-g:,:)
+-    real(real64),intent(out)::reference(:,:)
+-    integer,intent(out)::status
+-    integer::i,j,idx(4),cell(3),offset,other,st,n(3)
++    integer,intent(out)::status
++    integer::i,j,idx(4),cell(3),offset,n(3)
+     status=1;n=shape(q(:,:,:,1))-2*g
+     if(p%kind/=4.or.p%components/=8.or.size(q,4)/=8) return
+     if(.not.allocated(p%cell_pair_mask)) return
+-    if(any(shape(reference)/=[8,p%entries])) return
+     if(any(shape(p%cell_pair_lookup)/=[n+1,3])) return
+     do i=1,p%entries
+       j=p%permutation(i);idx=p%index(:,j);cell=idx(1:3);offset=8*(i-1)
+@@ -1012,8 +1011,14 @@
+       endif
+       p%send(offset+1:offset+8)=q(cell(1),cell(2),cell(3),:)
+     enddo
+-    call sparse_values(p%comm,p%scv,p%rcv,p%sdv,p%rdv,p%send,p%recv,.false.,st)
+-    if(st/=MPI_SUCCESS) return
++    status=0
++  end subroutine
++
++  subroutine shared_reconcile_base(p,status)
++    class(cube_shared_plan),intent(inout)::p
++    integer,intent(out)::status
++    integer::i,offset,other
++    status=1
+     do i=1,p%received
+       offset=8*(i-1);other=i
+       if(p%leader(i)/=p%partner(i)) then
+@@ -1027,8 +1032,16 @@
+       endif
+       p%reply(offset+1:offset+8)=p%recv(8*(other-1)+1:8*other)
+     enddo
+-    call sparse_values(p%comm,p%scv,p%rcv,p%sdv,p%rdv,p%reply,p%back,.true.,st)
+-    if(st/=MPI_SUCCESS) return
++    status=0
++  end subroutine
++
++  subroutine shared_install_base(p,reference,status)
++    class(cube_shared_plan),intent(in)::p
++    real(real64),intent(out)::reference(:,:)
++    integer,intent(out)::status
++    integer::i,j,offset
++    status=1
++    if(any(shape(reference)/=[8,p%entries]))return
+     do i=1,p%entries
+       j=p%permutation(i);offset=8*(i-1)
+       reference(:,j)=p%back(offset+1:offset+8)
+@@ -1036,6 +1049,64 @@
+     if(.not.all(ieee_is_finite(reference))) return
+     if(minval(reference(1,:))<=0.or.minval(reference(5,:))<=0) return
+     status=0
++  end subroutine
++
++  subroutine shared_exchange_base(p,g,q,reference,status)
++    class(cube_shared_plan),intent(inout)::p
++    integer,intent(in)::g
++    real(real64),intent(in)::q(1-g:,1-g:,1-g:,:)
++    real(real64),intent(out)::reference(:,:)
++    integer,intent(out)::status
++    status=1
++    if(p%comm==MPI_COMM_NULL.or.p%field_stage/=0.or.any(shape(reference)/=[8,p%entries]))return
++    call shared_pack_base(p,g,q,status);if(status/=0)return
++    call sparse_values(p%comm,p%scv,p%rcv,p%sdv,p%rdv,p%send,p%recv,.false.,status)
++    if(status/=MPI_SUCCESS)return
++    call shared_reconcile_base(p,status);if(status/=0)return
++    call sparse_values(p%comm,p%scv,p%rcv,p%sdv,p%rdv,p%reply,p%back,.true.,status)
++    if(status/=MPI_SUCCESS)return
++    call shared_install_base(p,reference,status)
++  end subroutine
++
++  subroutine shared_post_base(p,g,q,status)
++    class(cube_shared_plan),intent(inout),target::p
++    integer,intent(in)::g
++    real(real64),intent(in)::q(1-g:,1-g:,1-g:,:)
++    integer,intent(out)::status
++    real(real64),pointer,contiguous,asynchronous::outgoing(:),incoming(:)
++    status=1
++    if(p%comm==MPI_COMM_NULL.or.p%field_stage/=0)return
++    call shared_pack_base(p,g,q,status);if(status/=0)return
++    if(.not.allocated(p%field_requests))allocate(p%field_requests(2*size(p%scv)))
++    outgoing=>p%send;incoming=>p%recv
++    call sparse_post(p%comm,p%scv,p%rcv,p%sdv,p%rdv,outgoing,incoming,.false.,p%field_requests,p%field_message_count)
++    p%field_stage=3
++  end subroutine
++
++  subroutine shared_return_base(p,status)
++    class(cube_shared_plan),intent(inout),target::p
++    integer,intent(out)::status
++    real(real64),pointer,contiguous,asynchronous::outgoing(:),incoming(:)
++    status=1
++    if(p%field_stage/=3)return
++    call MPI_Waitall(p%field_message_count,p%field_requests,MPI_STATUSES_IGNORE,status)
++    if(status/=MPI_SUCCESS)return
++    call shared_reconcile_base(p,status);if(status/=0)return
++    outgoing=>p%reply;incoming=>p%back
++    call sparse_post(p%comm,p%scv,p%rcv,p%sdv,p%rdv,outgoing,incoming,.true.,p%field_requests,p%field_message_count)
++    p%field_stage=4
++  end subroutine
++
++  subroutine shared_finish_base(p,reference,status)
++    class(cube_shared_plan),intent(inout)::p
++    real(real64),intent(out)::reference(:,:)
++    integer,intent(out)::status
++    status=1
++    if(p%field_stage/=4.or.any(shape(reference)/=[8,p%entries]))return
++    call MPI_Waitall(p%field_message_count,p%field_requests,MPI_STATUSES_IGNORE,status)
++    if(status/=MPI_SUCCESS)return
++    p%field_stage=0
++    call shared_install_base(p,reference,status)
+   end subroutine
+ 
+   subroutine shared_close(p)
+--- a/event128/runtime/compact_io.py
++++ b/event128/runtime/compact_io.py
+@@ -28,6 +28,9 @@
+ 
+ 
+ def array(group, key, values):
++    if values.size >= 1024 and os.environ.get('CUBELFM_FAST_H5_ENCODER'):
++        from fast_h5 import array as encode_array
++        return encode_array(group, key, values, FILTERS)
+     options = FILTERS if values.size >= 1024 else {}
+     if values.ndim == 1 and options:
+         options = dict(options, chunks=(min(8192, values.size),))
+--- /dev/null
++++ b/event128/runtime/encode.c
+@@ -0,0 +1,42 @@
++#include <libdeflate.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++
++/* HDF5 Fletcher32 consumes little-endian 16-bit words and writes big-endian sums. */
++void fletcher32(const uint8_t *data, size_t length, uint8_t out[4])
++{
++    uint32_t s1 = 0, s2 = 0;
++    size_t words = length / 2;
++    while (words > 0) {
++        size_t n = words < 360 ? words : 360;
++        words -= n;
++        for (size_t i = 0; i < n; ++i, data += 2) {
++            s1 += data[0] + ((uint32_t)data[1] << 8);
++            s2 += s1;
++        }
++        s1 %= 65535;
++        s2 %= 65535;
++    }
++    if (length % 2) {
++        s1 = (s1 + *data) % 65535;
++        s2 = (s2 + s1) % 65535;
++    }
++    out[0] = (uint8_t)(s1 >> 8);
++    out[1] = (uint8_t)s1;
++    out[2] = (uint8_t)(s2 >> 8);
++    out[3] = (uint8_t)s2;
++}
++
++size_t encode_chunk(struct libdeflate_compressor *c, const uint8_t *raw, size_t count, size_t width,
++                    uint8_t *shuffle, uint8_t *out, size_t capacity)
++{
++    if (capacity < 4) return 0;
++    for (size_t byte = 0; byte < width; ++byte)
++        for (size_t element = 0; element < count; ++element)
++            shuffle[byte * count + element] = raw[element * width + byte];
++    const size_t compressed = libdeflate_zlib_compress(c, shuffle, count * width, out, capacity - 4);
++    if (compressed == 0) return 0;
++    fletcher32(out, compressed, out + compressed);
++    return compressed + 4;
++}
+--- /dev/null
++++ b/event128/runtime/fast_h5.py
+@@ -0,0 +1,46 @@
++import atexit
++import ctypes as ct
++from itertools import product
++import os
++import numpy as np
++
++library=ct.CDLL(os.environ["CUBELFM_LIBDEFLATE"])
++codec=ct.CDLL(os.environ["CUBELFM_FAST_H5_ENCODER"])
++library.libdeflate_alloc_compressor.argtypes=(ct.c_int,)
++library.libdeflate_alloc_compressor.restype=ct.c_void_p
++library.libdeflate_free_compressor.argtypes=(ct.c_void_p,)
++library.libdeflate_zlib_compress_bound.argtypes=(ct.c_void_p,ct.c_size_t)
++library.libdeflate_zlib_compress_bound.restype=ct.c_size_t
++codec.encode_chunk.argtypes=(ct.c_void_p,ct.c_void_p,ct.c_size_t,ct.c_size_t,ct.c_void_p,ct.c_void_p,ct.c_size_t)
++codec.encode_chunk.restype=ct.c_size_t
++compressor=library.libdeflate_alloc_compressor(4)
++if not compressor:
++    raise RuntimeError("Deflate allocation failed")
++atexit.register(library.libdeflate_free_compressor, compressor)
++
++def array(group, key, values, filters):
++    options=filters.copy()
++    if values.ndim==1:
++        options["chunks"]=(min(8192,values.size),)
++    dataset=group.create_dataset(key,shape=values.shape,dtype=values.dtype,**options)
++    count=int(np.prod(dataset.chunks))
++    width=values.dtype.itemsize
++    buffer_size=count*width
++    scratch=ct.create_string_buffer(buffer_size)
++    capacity=library.libdeflate_zlib_compress_bound(compressor,buffer_size)+4
++    buffer=ct.create_string_buffer(capacity)
++    padded=np.zeros(dataset.chunks,dtype=values.dtype)
++    for origin in product(*(range(0,n,c) for n,c in zip(values.shape,dataset.chunks))):
++        take=tuple(slice(o,o+c) for o,c in zip(origin,dataset.chunks))
++        chunk=values[take]
++        if chunk.shape!=dataset.chunks:
++            padded.fill(0)
++            padded[tuple(slice(0,n) for n in chunk.shape)]=chunk
++            chunk=padded
++        else:
++            chunk=np.ascontiguousarray(chunk)
++        encoded=codec.encode_chunk(compressor,chunk.ctypes.data,count,width,scratch,buffer,capacity)
++        if not encoded:
++            raise RuntimeError("Deflate compression failed")
++        dataset.id.write_direct_chunk(origin,memoryview(buffer).cast("B")[:encoded])
++    return dataset

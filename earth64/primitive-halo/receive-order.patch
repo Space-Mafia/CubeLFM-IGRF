@@ -1,0 +1,62 @@
+--- units/event/lfm_cube_mpi/lfm_cube_mpi.f90
++++ units/event/lfm_cube_mpi/lfm_cube_mpi.f90
+@@ -74,7 +74,7 @@
+     type(MPI_Comm),intent(in)::comm
+     integer,intent(out)::status
+     integer,allocatable::cells(:,:),owners(:),cursor(:),packed(:,:),incoming(:,:)
+-    integer::st,bad,i,q,pos,ranks,local(3),owner
++    integer::st,bad,i,q,pos,ranks,local(3),owner,h,d
+     call build_halo_local(p,layout,meridian,ng,nvars,cells,status)
+     call MPI_Allreduce(status,bad,1,MPI_INTEGER,MPI_MAX,comm,st)
+     status=1
+@@ -113,7 +113,16 @@
+     call MPI_Allreduce(bad,q,1,MPI_INTEGER,MPI_MAX,p%comm,st)
+     if(st/=MPI_SUCCESS.or.q/=0) return
+     p%scv=nvars*p%sc;p%rcv=nvars*p%rc;p%sdv=nvars*p%sd;p%rdv=nvars*p%rd
+-    allocate(p%send(nvars*p%received),p%recv(nvars*p%donors),p%samples(nvars,p%donors))
++    ! Map each stencil donor to its position in the receive buffer.
++    ! Keep the order of terms in each stencil.
++    do i=1,p%donors
++      owners(p%permutation(i))=i
++    enddo
++    do h=1,p%targets
++      d=p%terms(h)
++      p%reference(:d,h)=owners(p%reference(:d,h))
++    enddo
++    allocate(p%send(nvars*p%received),p%samples(nvars,p%donors))
+     if(p%nvars==8)then
+       p%ordered_metadata_ready=halo_ordered8_prepare(int(p%targets,c_int),int(p%donors,c_int), &
+         int(size(p%reference,1),c_int),int(size(p%weight,1),c_int),p%terms,p%reference,p%weight)==0
+@@ -270,12 +279,13 @@
+   end subroutine
+ 
+   subroutine halo_sync(p,values,status,bounded,positive,limited)
+-    class(cube_halo_plan),intent(inout)::p
++    class(cube_halo_plan),intent(inout),target::p
+     real(real64),intent(inout)::values(1-p%ng:,1-p%ng:,1-p%ng:,:)
+     integer,intent(out)::status
+     logical,optional,intent(in)::bounded(:),positive(:)
+     integer,optional,intent(out)::limited
+-    integer::i,j,k,h,z,st,idx(3),d,count
++    integer::i,k,h,z,st,idx(3),d,count
++    real(real64),pointer,contiguous,asynchronous::sample_buffer(:)
+     logical::need_lo(p%nvars),need_hi(p%nvars)
+     real(real64)::value,lo,hi,tick
+     logical::use_ordered,oracle,words_ok
+@@ -305,14 +315,10 @@
+       enddo
+     enddo
+     p%profile_seconds(1)=p%profile_seconds(1)+MPI_Wtime()-tick;tick=MPI_Wtime()
+-    call sparse_values(p%comm,p%scv,p%rcv,p%sdv,p%rdv,p%send,p%recv,.true.,st)
++    sample_buffer(1:p%nvars*p%donors)=>p%samples
++    call sparse_values(p%comm,p%scv,p%rcv,p%sdv,p%rdv,p%send,sample_buffer,.true.,st)
+     p%profile_seconds(2)=p%profile_seconds(2)+MPI_Wtime()-tick;tick=MPI_Wtime()
+     if(st/=0) return
+-    do i=1,p%donors
+-      j=p%permutation(i)
+-      p%samples(:,j)=p%recv(p%nvars*(i-1)+1:p%nvars*i)
+-    enddo
+-    p%profile_seconds(3)=p%profile_seconds(3)+MPI_Wtime()-tick;tick=MPI_Wtime()
+     if(.not.all(ieee_is_finite(p%samples))) return
+     ! Unique donors are exactly the union of all target stencils. Check
+     ! positive channels once; retain the original stencil MIN only where

@@ -1,0 +1,2037 @@
+--- a/event128/COMPILE_LINK.json
++++ b/event128/COMPILE_LINK.json
+@@ -531,6 +531,11 @@
+     "-lm",
+     "-Wl,-Map,@RUN@/build/model.map",
+     "-o",
+-    "@RUN@/build/cube_event128"
++    "@RUN@/build/cube_event128",
++    "face_prepare.o",
++    "reference_taylor.o",
++    "staggered_routes.o",
++    "reference_scatter.o",
++    "ordered_halo_channels.o"
+   ]
+ }
+--- a/event128/compiled/cube_lfm.f90
++++ b/event128/compiled/cube_lfm.f90
+@@ -192,6 +192,7 @@
+   close(profile_unit)
+  endif
+  call archive%close(c)
++ call c%close_face_route()
+  call MPI_Finalize(st)
+ contains
+  subroutine write_mi_update()
+--- /dev/null
++++ b/event128/compiled/face_prepare.c
+@@ -0,0 +1,61 @@
++#include <stddef.h>
++
++static inline void ghosts(size_t first,size_t last,const double *restrict base,
++                          size_t plane,size_t distance,const double *restrict area,
++                          const double *restrict mag,double *restrict face)
++{
++    for(size_t i=first;i<last;++i){
++        const size_t peer=i-distance;
++        const double bx=(base[i]+base[peer])*0.5;
++        const double by=(base[i+plane]+base[peer+plane])*0.5;
++        const double bz=(base[i+2*plane]+base[peer+2*plane])*0.5;
++        const double projection=((0.0+bx*area[3*i])+by*area[3*i+1])+bz*area[3*i+2];
++        face[i]=projection/mag[i];
++    }
++}
++
++void cube_yy_prepare_faces(int nx,int ny,int nz,int g,const double *restrict state,
++                           const double *restrict flux,const double *restrict background,
++                           const double *restrict area,const double *restrict magnitude,
++                           double *restrict field)
++{
++    const size_t x=nx+2*g,y=ny+2*g,z=nz+2*g;
++    const size_t stride[3]={1,x,x*y};
++    const int n[3]={nx,ny,nz};
++    const size_t volume=x*y*z;
++    const size_t iface=(size_t)nx+1,jface=(size_t)ny+1,kface=(size_t)nz+1;
++    const size_t faces=iface*jface*kface;
++    const double *magnetic=state+5*volume;
++    for(int d=0;d<3;++d){
++        double *restrict out=field+d*volume;
++        const double *restrict areas=area+3*d*volume;
++        const double *restrict magnitudes=magnitude+d*volume;
++        const double *restrict phi=flux+d*faces,*restrict ref=background+d*faces;
++        for(size_t k=0;k<z;++k){
++            for(size_t j=0;j<y;++j){
++                const size_t row=x*(j+y*k);
++                const int active_j=j>=(size_t)g && j<(size_t)(g+ny+(d==1));
++                const int active_k=k>=(size_t)g && k<(size_t)(g+nz+(d==2));
++                const size_t last_internal=(size_t)(g+n[0]+(d==0));
++                size_t from=0;
++                size_t delta=stride[d];
++                if(d==0){
++                    ghosts(row,row+1,magnetic,volume,0,areas,magnitudes,out);
++                    from=1;
++                }else if((d==1 && j==0)||(d==2 && k==0)){
++                    delta=0;
++                }
++                if(!active_j || !active_k){
++                    ghosts(row+from,row+x,magnetic,volume,delta,areas,magnitudes,out);
++                    continue;
++                }
++                ghosts(row+from,row+g,magnetic,volume,delta,areas,magnitudes,out);
++                ghosts(row+last_internal,row+x,magnetic,volume,delta,areas,magnitudes,out);
++                const size_t qj=j-g+(d!=1),qk=k-g+(d!=2);
++                const size_t at=iface*(qj+jface*qk)+(d!=0);
++                for(size_t i=(size_t)g;i<last_internal;++i)
++                    out[row+i]=(phi[at+i-g]-ref[at+i-g])/magnitudes[row+i];
++            }
++        }
++    }
++}
+--- a/event128/compiled/lfm_cube_evolution.f90
++++ b/event128/compiled/lfm_cube_evolution.f90
+@@ -5,6 +5,7 @@
+  use, intrinsic::ieee_arithmetic,only:ieee_is_finite
+  use mpi_f08
+  use lfm_cube_topology
++ use staggered_routes,only:staggered_route
+  use lfm_cube_mesh
+  use lfm_cube_mpi
+  use lfm_cube_native_geometry
+@@ -22,9 +23,11 @@
+  real(real64),save,private::equivalent_cost_s(8)=0
+  ! Derived scheduling only: all96 owners keep complete MHD work.
+  type(MPI_Comm),save,private::rotation_work_comm=MPI_COMM_NULL
+- logical,save,private::rotation_work_ready=.false.
++ logical,save,private::rotation_work_ready=.false.,local_wall_series=.false.
+  integer,save,private::rotation_work_rank=-1,rotation_work_ranks=0
+  real(real64),save,private::rotation_work_time=-1
++ integer,parameter,private::corotation_degree=5,corotation_size=2*corotation_degree+1
++ real(real64),allocatable,save,private::corotation_series(:,:)
+  real(real64),allocatable,save,private::rotation_edge_points(:,:),rotation_edge_values(:),rotation_local_values(:)
+  integer,allocatable,save,private::rotation_counts(:),rotation_offsets(:)
+ 
+@@ -60,6 +63,8 @@
+  ! One allocatable component is one complete plane: taking a 4-D slab would
+  ! make component/channel slices strided and trigger hidden wrapper copies.
+  type cube_hydro_plane_geometry
++  integer(c_int),allocatable::reference_sites(:,:)
++  real(real64),allocatable::reference_floor(:,:)
+   real(real64),allocatable::volume(:,:),area(:,:),frame(:,:,:),background(:,:,:)
+  end type
+  type cube_bfield_plane_geometry
+@@ -71,6 +76,7 @@
+   type(cube_bfield_plane_geometry),allocatable::bfield(:)
+  end type
+  type cube_model
++  type(staggered_route),allocatable,private::face_route
+   type(cube_meridian)::m
+   type(cube_patch)::p
+   type(cube_layout)::layout
+@@ -95,6 +101,7 @@
+   real(real64)::phase_seconds(8)=0,io_seconds=0,diagnostic_seconds=0,cleanup_seconds=0
+   real(real64)::outer_seconds(3)=0
+   real(real64)::guard_boundary_seconds=0,face_guard_seconds(3)=0,staggered_guard_seconds(3)=0
++  logical,private::pack_earth128_planes=.false.,fast_reference_scatter=.false.
+   logical::mi_enabled=.false.
+   real(real64)::mi_cadence=10,mi_next=10
+   integer::mi_updates=0
+@@ -124,6 +131,7 @@
+   procedure::advance=>model_advance
+   procedure::guards=>model_guards
+   procedure::face_guards=>model_face_guards
++  procedure::close_face_route=>model_close_face_route
+   procedure::diagnose=>model_diagnose
+   procedure::dump=>model_dump
+   procedure::checkpoint=>model_checkpoint
+@@ -133,6 +141,14 @@
+   procedure::dump_mi=>model_dump_mi
+  end type
+  interface
++  subroutine scatter_quadrature(points,sites,floor,raw,full,pressure,packed) bind(C,name='cube_yy_scatter_quadrature')
++   import c_int,c_double
++   integer(c_int),value::points
++   integer(c_int),intent(in)::sites(*)
++   real(c_double),intent(in)::floor(*),raw(*)
++   real(c_double),intent(inout)::full(*),pressure(*)
++   real(c_double),intent(out)::packed(*)
++  end subroutine
+   integer(c_int) function pack_hydro_plane(n,g,d,k,q,p,s,qb,qp) bind(C,name='cube_yy_pack_hydro_plane')
+    import c_int,c_double
+    integer(c_int),intent(in)::n(3)
+@@ -140,12 +156,20 @@
+    real(c_double),intent(in)::q(*),p(*),s(*)
+    real(c_double),intent(out)::qb(*),qp(*)
+   end function
++  subroutine prepare_faces_simd(nx,ny,nz,g,q,phi,ref,area,mag,bf) bind(C,name='cube_yy_prepare_faces')
++   use iso_c_binding,only:c_int,c_ptr
++   integer(c_int),value::nx,ny,nz,g
++   type(c_ptr),value::q,phi,ref,area,mag,bf
++  end subroutine
+   integer(c_int) function pack_bfield_plane(n,g,d,k,q,p,bf,bp,ref,area,mag,u,emf,qb,qp,bb,pp) bind(C,name='cube_yy_pack_bfield_plane')
+    import c_int,c_double
+    integer(c_int),intent(in)::n(3)
+    integer(c_int),value::g,d,k
+    real(c_double),intent(in)::q(*),p(*),bf(*),bp(*),ref(*),area(*),mag(*),u(3),emf(3)
+    real(c_double),intent(out)::qb(*),qp(*),bb(*),pp(*)
++  end function
++  integer(c_int) function enable_local_wall_series() bind(C,name='cube_yy_enable_wall_series')
++   import c_int
+   end function
+   integer(c_int) function distributed_wall_prepare(comm) bind(C,name='cube_yy_distributed_wall_prepare')
+    import c_int
+@@ -163,6 +187,14 @@
+   end function
+   subroutine distributed_wall_release() bind(C,name='cube_yy_distributed_wall_release')
+   end subroutine
++  integer(c_int) function reference_taylor(slot,n,bank,active,time,spin_rate,result) bind(C,name='cube_yy_reference_taylor')
++   import c_int,c_double
++   integer(c_int),value::slot,n
++   integer(c_int),intent(in)::active(*)
++   real(c_double),intent(in)::bank(*)
++   real(c_double),value::time,spin_rate
++   real(c_double),intent(out)::result(*)
++  end function
+   integer(c_int) function direct_reference_eval(count,bank,active,w,r) bind(C,name='cube_yy_direct_reference_evaluate')
+    import c_int,c_double
+    integer(c_int),value::count
+@@ -390,6 +422,16 @@
+   call demand(st==0,'six-patch regular MPI layout')
+   c%n=c%layout%local;n=c%n
+   call demand(all(n>=ng+1),'every local extent must be at least ghost width plus1')
++  call get_environment_variable('CUBE_DIRECT_STAGGERED',trace,status=st)
++  if(st==0.and.trim(trace)=='1'.and.any(c%layout%dims>1))then
++   allocate(c%face_route)
++   call c%face_route%init(c%layout,ng,MPI_COMM_WORLD,1)
++  endif
++  call get_environment_variable('CUBE_EARTH128_PLANE_PACK',trace,status=st)
++  c%pack_earth128_planes=st==0.and.trim(trace)=='1'.and.all(n==[16,24,24]).and.c%sweep_cache_enabled.and.c%mode>=2
++  if(c%pack_earth128_planes.and.c%rank==0)write(*,*)'EARTH128_PACK_PLANES enabled'
++  call get_environment_variable('CUBE_EARTH128_REFERENCE_SCATTER',trace,status=st)
++  c%fast_reference_scatter=st==0.and.trim(trace)=='1'.and.c%sweep_cache_enabled
+   if(c%rank==0) write(*,*) 'INIT_LAYOUT_PASS ',n
+   call c%p%init_mapped(c%layout,c%m,st);call demand(st==0,'active mapped geometry')
+   if(c%rank==0) write(*,*) 'INIT_ACTIVE_MESH_PASS'
+@@ -504,12 +546,16 @@
+   integer::colour,key,st,i,j,k,l,nedge,local,global,owned
+   real(real64),parameter::epochs(8)=[0._real64,.173456789_real64,7200.0050561318985_real64, &
+    10800._real64,21600.104527889976_real64,32400._real64,43199.823456789_real64,43200._real64]
+-  real(real64)::original
++  real(real64)::original,approximation,peak,maxerr,weights(corotation_size)
+   integer::epoch
+-  if(.not.c%mi_enabled.or.c%layout%dims(1)/=4)return
++  character(1)::series_setting,wall_setting
++  if(.not.c%mi_enabled.or.all(c%layout%dims(1)/=[4,8]))return
+   colour=c%layout%face+6*(c%layout%coord(2)+c%layout%dims(2)*c%layout%coord(3));key=c%layout%coord(1)
++  ! Each angular tile keeps the same four rotation workers on both radial layouts.
++  if(key>=4)colour=MPI_UNDEFINED
+   call MPI_Comm_split(MPI_COMM_WORLD,colour,key,rotation_work_comm,st)
+   call demand(st==MPI_SUCCESS,'private four-owner rotation communicator')
++  if(colour==MPI_UNDEFINED)return
+   call MPI_Comm_rank(rotation_work_comm,rotation_work_rank,st)
+   call demand(st==MPI_SUCCESS.and.rotation_work_rank==key,'radial rotation worker owner identity')
+   call MPI_Comm_size(rotation_work_comm,rotation_work_ranks,st)
+@@ -541,13 +587,17 @@
+   st=distributed_wall_prepare(int(rotation_work_comm%MPI_VAL,c_int))
+   call demand(st==0,'original magnetic-wall geometry and derived cache worker broadcast')
+   rotation_work_ready=.true.
++  call get_environment_variable('CUBE_COROTATION_SERIES',series_setting,status=st)
++  if(st==0.and.series_setting=='1')call prepare_corotation_series()
++  peak=0;maxerr=0
+   ! New execution-owner qualification only. No physical clock/default changes.
+   do epoch=1,size(epochs)
+    st=distributed_wall_prefetch(int(rotation_work_comm%MPI_VAL,c_int),epochs(epoch),-1._real64)
+    call demand(st==0,'original magnetic-wall worker epoch status')
+    st=distributed_wall_check(int(rotation_work_comm%MPI_VAL,c_int),epochs(epoch))
+    call demand(st==0,'original magnetic-wall all-point all-worker WORD equality')
+-   call refresh_rotation_work(epochs(epoch))
++   call refresh_rotation_work(epochs(epoch),original=.true.)
++   if(allocated(corotation_series))call corotation_weights(epochs(epoch),weights)
+    local=0
+    if(rotation_work_rank==0)then
+     do l=1,nedge
+@@ -559,18 +609,98 @@
+       write(*,*)'ROTATION_WORKER_WORD_MISMATCH ',c%rank,epoch,l,original,rotation_edge_values(l)
+       local=2;exit
+      endif
+-    enddo
++     if(allocated(corotation_series))then
++      approximation=dot_product(weights,corotation_series(:,l))
++      peak=max(peak,abs(original))
++      maxerr=max(maxerr,abs(approximation-original))
++     endif
++    enddo
++    if(allocated(corotation_series))then
++     if(.not.ieee_is_finite(maxerr).or.maxerr>5.e-13_real64*max(tiny(peak),peak))local=3
++    endif
+    endif
+    call MPI_Bcast(local,1,MPI_INTEGER,0,rotation_work_comm,st)
+    call demand(st==MPI_SUCCESS.and.local==0,'original corotation function all-edge all-worker WORD equality')
+   enddo
++  call get_environment_variable('CUBE_EARTH128_WALL_SERIES',wall_setting,status=st)
++  local_wall_series=st==0.and.wall_setting=='1'
++  local=0
++  if(local_wall_series.and.rotation_work_rank==0)local=enable_local_wall_series()
++  call MPI_Bcast(local,1,MPI_INTEGER,0,rotation_work_comm,st)
++  call demand(st==MPI_SUCCESS.and.local==0,'local magnetic-wall series qualified on original wall points')
+   rotation_work_time=-1
++  if(allocated(corotation_series).and.rotation_work_rank==0) &
++   write(*,*)'CUBE_COROTATION_SERIES sampled accuracy passed ',c%rank,maxerr/max(tiny(peak),peak)
+   if(rotation_work_rank==0)write(*,*)'ORIGINAL_COROTATION_DISTRIBUTED_WORD_PASS ',c%rank,nedge*size(epochs)
+  end subroutine
+- subroutine refresh_rotation_work(time)
++ subroutine corotation_weights(time,weights)
+   real(real64),intent(in)::time
++  real(real64),intent(out)::weights(corotation_size)
++  real(real64)::phase
++  integer::harmonic
++  phase=yy_spin_omega_rad_s*time
++  weights(1)=1._real64
++  do harmonic=1,corotation_degree
++   weights(2*harmonic)=cos(harmonic*phase)
++   weights(2*harmonic+1)=sin(harmonic*phase)
++  enddo
++ end subroutine
++
++ subroutine prepare_corotation_series()
++  ! The fixed-edge GINT integral is linear in the rotated harmonic field.
++  ! The field normalization round trip can introduce floating-point drift.
++  real(real64)::basis(corotation_size,corotation_size),sample,phase,twopi
++  real(real64),allocatable::part(:,:)
++  integer::first,j,l,t,st,local,global
++  first=rotation_offsets(rotation_work_rank+1)+1
++  allocate(part(corotation_size,size(rotation_local_values)), &
++           corotation_series(corotation_size,size(rotation_edge_values)),stat=local)
++  call MPI_Allreduce(local,global,1,MPI_INTEGER,MPI_MAX,rotation_work_comm,st)
++  call demand(st==MPI_SUCCESS.and.global==0,'corotation harmonic coefficient buffers')
++  twopi=2*acos(-1._real64)
++  do t=1,corotation_size
++   phase=twopi*(t-1)/corotation_size
++   call corotation_weights(phase/yy_spin_omega_rad_s,basis(:,t))
++   basis(1,t)=1._real64/corotation_size
++   basis(2:,t)=basis(2:,t)*(2._real64/corotation_size)
++  enddo
++  part=0;local=0
++  do j=1,size(rotation_local_values)
++   l=first+j-1
++   do t=1,corotation_size
++    phase=twopi*(t-1)/corotation_size
++    call yy_corotation_edge(rotation_edge_points(1:3,l),rotation_edge_points(4:6,l), &
++         phase/yy_spin_omega_rad_s,sample,st)
++    if(st/=0)then
++     local=1
++     exit
++    endif
++    part(:,j)=part(:,j)+basis(:,t)*sample
++   enddo
++  enddo
++  call MPI_Allreduce(local,global,1,MPI_INTEGER,MPI_MAX,rotation_work_comm,st)
++  call demand(st==MPI_SUCCESS.and.global==0,'corotation GINT harmonic calibration')
++  call MPI_Gatherv(part,size(part),MPI_DOUBLE_PRECISION,corotation_series, &
++       corotation_size*rotation_counts,corotation_size*rotation_offsets,MPI_DOUBLE_PRECISION,0,rotation_work_comm,st)
++  call demand(st==MPI_SUCCESS,'corotation harmonic coefficient gather')
++ end subroutine
++
++ subroutine refresh_rotation_work(time,original)
++  real(real64),intent(in)::time
++  logical,optional,intent(in)::original
++  real(real64)::weights(corotation_size)
+   integer::first,last,l,j,local,global,st
+   if(.not.rotation_work_ready)return
++  if(allocated(corotation_series).and..not.present(original))then
++   if(rotation_work_rank==0)then
++    call corotation_weights(time,weights)
++    do l=1,size(rotation_edge_values)
++     rotation_edge_values(l)=dot_product(weights,corotation_series(:,l))
++    enddo
++   endif
++   rotation_work_time=time
++   return
++  endif
+   first=rotation_offsets(rotation_work_rank+1)+1;last=first+rotation_counts(rotation_work_rank+1)-1
+   local=0;j=0
+   do l=first,last
+@@ -593,8 +723,9 @@
+   call distributed_wall_release()
+   call MPI_Comm_free(rotation_work_comm,st)
+   call demand(st==MPI_SUCCESS,'private rotating-edge communicator release')
+-  rotation_work_ready=.false.;rotation_work_time=-1
++  rotation_work_ready=.false.;local_wall_series=.false.;rotation_work_time=-1
+   deallocate(rotation_edge_points,rotation_edge_values,rotation_local_values,rotation_counts,rotation_offsets)
++  if(allocated(corotation_series))deallocate(corotation_series)
+  end subroutine
+  subroutine model_prepare_sweeps(c)
+   class(cube_model),intent(inout)::c
+@@ -611,6 +742,7 @@
+     associate(h=>c%sweep(d)%hydro(kk))
+      allocate(h%volume(1-ng:n(d)+ng,1-ng:n(a)+ng),h%area(n(d)+1,n(a)), &
+       h%frame(n(d)+1,n(a),9),h%background(n(d)+1,n(a),8))
++     if(c%fast_reference_scatter)allocate(h%reference_sites(n(d)+1,n(a)),h%reference_floor(n(d)+1,n(a)))
+      idx(baxis)=kk
+      do jj=1-ng,n(a)+ng
+       idx(a)=jj
+@@ -624,10 +756,16 @@
+        idx(d)=ii;normal=c%area(:,idx(1),idx(2),idx(3),d);h%area(ii,jj)=norm2(normal)
+        call frame_from_normal(normal,frame);h%frame(ii,jj,:)=frame
+        ed=idx;ed(d)=ed(d)-1;h%background(ii,jj,:)=yy_hydro_full_quad(:,ed(1),ed(2),ed(3),d)
++       if(c%fast_reference_scatter)then
++        h%reference_sites(ii,jj)=int(ed(1)+(n(1)+1)*(ed(2)+(n(2)+1)*(ed(3)+(n(3)+1)*(d-1))),c_int)
++        h%reference_floor(ii,jj)=1.e-20_real64/c%area_magnitude(idx(1),idx(2),idx(3),d)
++       endif
+       enddo
+      enddo
+      c%sweep_cache_bytes=c%sweep_cache_bytes+8_int64*(size(h%volume,kind=int64)+size(h%area,kind=int64) &
+       +size(h%frame,kind=int64)+size(h%background,kind=int64))
++     if(c%fast_reference_scatter) c%sweep_cache_bytes=c%sweep_cache_bytes+ &
++      4_int64*size(h%reference_sites,kind=int64)+8_int64*size(h%reference_floor,kind=int64)
+     end associate
+    enddo
+    do kk=1,n(d)
+@@ -1236,18 +1374,72 @@
+   enddo
+   write(*,*)'EXACT_REFERENCE_EVALUATION_WORD_PASS rank/words=',c%rank,checked
+  end subroutine
++ subroutine evaluate_taylor_bank(slot,bank,active,time,w,values,count,check)
++  integer(c_int),intent(in)::slot,active(:)
++  real(real64),intent(in)::bank(:,:,:),time,w(21)
++  real(real64),intent(out)::values(*)
++  logical,intent(in)::check
++  real(real64),allocatable::original(:)
++  real(real64)::scale,error
++  integer(c_int),intent(in)::count
++  integer(c_int)::st
++  st=reference_taylor(slot,count,bank,active,time,yy_spin_omega_rad_s,values)
++  call demand(st==0,'Taylor rotating reference cache')
++  if(.not.check)return
++  allocate(original(count))
++  st=direct_reference_eval(count,bank,active,w,original)
++  call demand(st==0,'harmonic rotating reference witness')
++  scale=maxval(abs(original))
++  error=maxval(abs(values(1:count)-original))
++  call demand(all(ieee_is_finite(values(1:count))).and.error<=5.e-15_real64*scale,'Taylor rotating reference peak error')
++ end subroutine
+  subroutine update_hydro_time_reference(c)
+   class(cube_model),intent(inout)::c
+   real(real64)::values(11),shift(3),face_values(3),edge_values(3),phase,area,weights(21)
+   integer::n(3),i,j,k,d,ed(3),idx(3),a,b,ii,jj,kk
++  integer::status
++  logical::check
++  logical,save::configured=.false.,taylor=.false.
++  character(1)::setting
+   if(.not.allocated(yy_hydro_quad_coef))return
++  if(.not.configured)then
++   call get_environment_variable('CUBE_REFERENCE_TAYLOR',setting,status=status)
++   taylor=status==0.and.setting=='1'
++   configured=.true.
++  endif
+   n=c%n;phase=yy_spin_omega_rad_s*c%time
+   ! Same qualified harmonic polynomial; trig weights computed once per time.
+   weights(1)=1
+   do i=1,10
+    weights(2*i)=cos(i*phase);weights(2*i+1)=sin(i*phase)
+   enddo
+-  call evaluate_direct_reference(weights)
++  if(taylor.and.c%step>=2)then
++   check=c%step<=8.or.iand(c%step,c%step-1)==0.or.mod(c%step,250)==0
++   ! The direct banks are packed in the same flat order as their outputs.
++   call evaluate_taylor_bank(0_c_int,direct_cell_bank,direct_cell_active,c%time,weights, &
++    yy_hydro_cell_shift,int(size(yy_hydro_cell_shift),c_int),check)
++   call evaluate_taylor_bank(1_c_int,direct_face_bank,direct_face_active,c%time,weights, &
++    yy_bfield_face_reference,int(size(yy_bfield_face_reference),c_int),check)
++   call evaluate_taylor_bank(2_c_int,direct_edge_bank,direct_edge_active,c%time,weights, &
++    yy_bfield_edge_reference,int(size(yy_bfield_edge_reference),c_int),check)
++   call evaluate_taylor_bank(3_c_int,direct_quad_bank,direct_quad_active,c%time,weights, &
++    direct_quad_values,int(size(direct_quad_values),c_int),check)
++   if(c%step==2.and.c%rank==0)write(*,*)'EARTH128_REFERENCE_TAYLOR peak checks passed'
++  else
++   call evaluate_direct_reference(weights)
++  endif
++  if(c%fast_reference_scatter.and.c%sweep_cache_ready)then
++   do d=1,3
++    do kk=1,size(c%sweep(d)%hydro)
++     associate(h=>c%sweep(d)%hydro(kk))
++      call scatter_quadrature(int(size(h%reference_sites),c_int),h%reference_sites,h%reference_floor, &
++       direct_quad_values,yy_hydro_full_quad,yy_background_pressure_correction,h%background)
++     end associate
++    enddo
++   enddo
++   if(c%step==1.and.c%rank==0)write(*,*)'EARTH128_REFERENCE_SCATTER applied'
++   return
++  endif
+   do d=1,3
+    do k=1,n(3)+merge(1,0,d==3);do j=1,n(2)+merge(1,0,d==2);do i=1,n(1)+merge(1,0,d==1)
+     idx=[i,j,k];ed=idx;ed(d)=ed(d)-1;area=c%area_magnitude(i,j,k,d)
+@@ -1432,16 +1624,14 @@
+   enddo
+   status=MPI_SUCCESS
+  end subroutine
+- subroutine model_face_guards(c,q,phi,bf,predictor_factor)
++ subroutine prepare_faces_scalar(c,q,phi,bf,record)
+   class(cube_model),intent(inout)::c
+-  real(real64),intent(inout)::q(1-ng:,1-ng:,1-ng:,:)
+-  real(real64),intent(in)::phi(0:,0:,0:,:)
+-  real(real64),allocatable,intent(out)::bf(:,:,:,:)
+-  real(real64),optional,intent(in)::predictor_factor
+-  real(real64)::wall_tfac
+-  integer::i,j,k,d,idx(3),p(3),n(3),st,low(3),high(3)
+-  real(real64)::b(3),v(3,4),x(3),wind(8),tick,exact_wall_tick
+-  tick=MPI_Wtime();n=c%n;allocate(bf(1-ng:n(1)+ng,1-ng:n(2)+ng,1-ng:n(3)+ng,3))
++  real(real64),intent(in)::q(1-ng:,1-ng:,1-ng:,:),phi(0:,0:,0:,:)
++  real(real64),intent(out)::bf(1-ng:,1-ng:,1-ng:,:)
++  logical,intent(in)::record
++  integer::i,j,k,d,idx(3),p(3),n(3),low(3),high(3)
++  real(real64)::b(3),tick
++  n=c%n;tick=MPI_Wtime()
+   do d=1,3
+    low=1;high=n;high(d)=high(d)+1
+    do k=1-ng,n(3)+ng
+@@ -1458,8 +1648,12 @@
+     enddo
+    enddo
+   enddo
+-  c%face_guard_seconds(1)=c%face_guard_seconds(1)+MPI_Wtime()-tick;tick=MPI_Wtime()
+-  c%face_guard_seconds(2)=c%face_guard_seconds(2)+MPI_Wtime()-tick;tick=MPI_Wtime()
++  if(record)then
++   c%face_guard_seconds(1)=c%face_guard_seconds(1)+MPI_Wtime()-tick;tick=MPI_Wtime()
++  endif
++  if(record)then
++   c%face_guard_seconds(2)=c%face_guard_seconds(2)+MPI_Wtime()-tick;tick=MPI_Wtime()
++  endif
+   do d=1,3
+    ! Exactly the old valid index set and iteration order, expressed as loop
+    ! bounds instead of an allocatable PACK result at every candidate face.
+@@ -1473,15 +1667,81 @@
+     enddo
+    enddo
+   enddo
+-  c%face_guard_seconds(3)=c%face_guard_seconds(3)+MPI_Wtime()-tick
++  if(record)then
++   c%face_guard_seconds(3)=c%face_guard_seconds(3)+MPI_Wtime()-tick
++  endif
++ end subroutine
++
++ subroutine model_close_face_route(c)
++  class(cube_model),intent(inout)::c
++  if(allocated(c%face_route))then
++   call c%face_route%close()
++   deallocate(c%face_route)
++  endif
++ end subroutine
++ subroutine model_face_guards(c,q,phi,bf,predictor_factor)
++  use iso_c_binding,only:c_loc
++  class(cube_model),intent(inout),target::c
++  real(real64),intent(inout),target::q(1-ng:,1-ng:,1-ng:,:)
++  real(real64),intent(in),target::phi(0:,0:,0:,:)
++  real(real64),allocatable,intent(out),target::bf(:,:,:,:)
++  real(real64),optional,intent(in)::predictor_factor
++  real(real64),allocatable::expected(:,:,:,:)
++  real(real64)::wall_tfac,tick,exact_wall_tick
++  integer::n(3),st,first_diff
++  integer(int64),allocatable::expected_words(:),actual_words(:)
++  character(1)::setting
++  logical,save::configured=.false.,simd=.false.
++  n=c%n;allocate(bf(1-ng:n(1)+ng,1-ng:n(2)+ng,1-ng:n(3)+ng,3))
++  if(.not.configured)then
++   call get_environment_variable('CUBE_SIMD_FACE_PREPARE',setting,status=st)
++   simd=st==0.and.setting=='1'
++   configured=.true.
++  endif
++  if(simd.and.is_contiguous(q).and.is_contiguous(phi))then
++   tick=MPI_Wtime()
++   call prepare_faces_simd(n(1),n(2),n(3),ng,c_loc(q),c_loc(phi),c_loc(c%background_flux), &
++        c_loc(c%area),c_loc(c%area_magnitude),c_loc(bf))
++   c%face_guard_seconds(1)=c%face_guard_seconds(1)+MPI_Wtime()-tick
++   if(c%step<=8.or.iand(c%step,c%step-1)==0)then
++    allocate(expected,mold=bf)
++    call prepare_faces_scalar(c,q,phi,expected,.false.)
++    expected_words=transfer(expected,[0_int64],size(expected))
++    actual_words=transfer(bf,[0_int64],size(bf))
++    if(any(actual_words/=expected_words))then
++     first_diff=findloc(actual_words/=expected_words,.true.,dim=1)
++     write(*,'(a,3i9,2z18.16)') 'SIMD FACE WORD rank/step/offset/old/new ',c%rank,c%step,first_diff, &
++        expected_words(first_diff),actual_words(first_diff)
++     error stop 'SIMD face preparation changed reconstructed or CT face words'
++    endif
++    if(c%step==1.and.c%rank==0)write(*,*)'CUBE_SIMD_FACE_PREPARE word checks passed'
++   endif
++  else
++   call prepare_faces_scalar(c,q,phi,bf,.true.)
++  endif
+   tick=MPI_Wtime()
+   call outer_face_fields(c,q,phi,bf)
+   c%outer_seconds(1)=c%outer_seconds(1)+MPI_Wtime()-tick
+   ! Same-patch normal/tangent face values are copied exactly on every tiled
+   ! axis. Cross-patch angular guards retain the Cartesian reconstruction;
+   ! evolving shared integrals remain owned by the existing CT plans.
+-  call cube_staggered_patch_guards(c%layout,bf,ng,MPI_COMM_WORLD,st,c%staggered_guard_seconds)
+-  call demand(st==MPI_SUCCESS,'exact same-patch staggered guards')
++  if(allocated(c%face_route))then
++   if(c%step<=8.or.iand(c%step,c%step-1)==0)then
++    if(.not.allocated(expected))allocate(expected,mold=bf)
++    expected=bf
++    call cube_staggered_patch_guards(c%layout,expected,ng,MPI_COMM_WORLD,st)
++    call demand(st==MPI_SUCCESS,'staggered guard witness exchange')
++    call c%face_route%exchange(bf,c%staggered_guard_seconds)
++    call demand(all(transfer(expected,[0_int64],size(expected))==transfer(bf,[0_int64],size(bf))), &
++      'persistent direct staggered guards match the staged route')
++    if(c%step==1.and.c%rank==0)write(*,*)'EARTH128_DIRECT_STAGGERED word check passed'
++   else
++    call c%face_route%exchange(bf,c%staggered_guard_seconds)
++   endif
++  else
++   call cube_staggered_patch_guards(c%layout,bf,ng,MPI_COMM_WORLD,st,c%staggered_guard_seconds)
++   call demand(st==MPI_SUCCESS,'exact same-patch staggered guards')
++  endif
+   if(c%mode>=1.and.c%layout%coord(1)==0) then
+    wall_tfac=0;if(present(predictor_factor)) wall_tfac=predictor_factor
+    exact_wall_tick=MPI_Wtime()
+@@ -1607,10 +1867,10 @@
+   integer::n(3),d,a,baxis,i,j,k,cvar,ii,jj,kk,idx(3),ed(3),low(3),high(3),st,failure_unit,failure_io,rotation_index
+   character(96)::failure_name
+   n=c%n;advance_start=MPI_Wtime();tick=advance_start
+-  copy_fast=c%sweep_cache_enabled.and.c%mode>=2.and.all(n==[16,12,12])
++  copy_fast=c%sweep_cache_enabled.and.c%mode>=2.and.(all(n==[16,12,12]).or.c%pack_earth128_planes)
+   copy_check=c%step<8.or.iand(c%step,c%step-1)==0
+   exact_cost_tick=MPI_Wtime()
+-  if(rotation_work_ready)then
++  if(rotation_work_ready.and..not.local_wall_series)then
+    st=distributed_wall_prefetch(int(rotation_work_comm%MPI_VAL,c_int),c%time,c%dt_old)
+    call demand(st==0,'original magnetic-wall current and original previous epoch workers')
+   endif
+@@ -1909,14 +2169,16 @@
+   c%outer_seconds(3)=c%outer_seconds(3)+MPI_Wtime()-tick_boundary
+   c%history=q0;c%dt_old=dt;c%time=c%time+dt;c%step=c%step+1
+   c%phase_seconds(5)=c%phase_seconds(5)+MPI_Wtime()-tick;tick=MPI_Wtime()
+-  audit=c%phi;call c%faces%sync(audit,st,jump);call demand(st==0,'post CT shared face audit')
++  audit=c%phi;call c%faces%sync(audit,st);call demand(st==0,'post CT shared face audit')
+   scale=maxval(abs(c%phi));errors(1)=maxval(abs(cube_divergence(c%phi,n)-before))/max(tiny(scale),scale)
+-  ! sync returns a global jump; normalize the actual local correction by its local flux scale.
++  ! Normalize the local correction before reducing the per-rank audit results.
+   errors(2)=maxval(abs(audit-c%phi))/max(tiny(scale),scale)
+   errors(3)=maxval(abs(c%q(1:n(1),1:n(2),1:n(3),:)))
+   call demand(all(ieee_is_finite(c%q(1:n(1),1:n(2),1:n(3),:))),'finite updated state')
+   call MPI_Allreduce(MPI_IN_PLACE,errors,3,MPI_DOUBLE_PRECISION,MPI_MAX,MPI_COMM_WORLD,st)
+   if(maxval(errors(1:2))>=1.e-11_real64) then
++   ! The unnormalized global jump is only used by the failure report.
++   audit=c%phi;call c%faces%sync(audit,st,jump);call demand(st==0,'post CT failure report')
+    write(*,*) 'YY_CT_FAILURE rank/step/time/dt/errors/scale/jump=',c%rank,c%step,c%time,dt,errors,scale,jump
+    write(failure_name,'("yy_ct_failure_rank",i0.3,".bin")') c%rank
+    open(newunit=failure_unit,file=trim(failure_name),status='new',access='stream', &
+--- /dev/null
++++ b/event128/compiled/ordered_halo_channels.c
+@@ -0,0 +1,55 @@
++/* Original donor order; independent primitive channels in AVX2 lanes.
++ * Bounded modes and unsupported/invalid plan metadata use the unchanged
++ * Fortran path. Original finite and positive donor screens run before this.
++ * No reconstruction, clipping, floors, interpolation weights or MPI changes. */
++#include <immintrin.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++#include <math.h>
++_Static_assert(sizeof(double)==8&&sizeof(int)==4,"Cube REAL64/INTEGER C ABI");
++int cube_yy_halo_ordered8_validate(int nt,int nd,int ldr,int ldw,
++ const int *terms,const int *reference,const double *weight){
++ if(nt<0||nd<0||ldr<1||ldw<1||!terms||!reference||!weight)return 2;
++ for(int h=0;h<nt;++h){
++  int d=terms[h];if(d<1||d>ldr||d>ldw)return 2;
++  for(int k=0;k<d;++k)if(reference[(size_t)h*ldr+k]<1||reference[(size_t)h*ldr+k]>nd||!isfinite(weight[(size_t)h*ldw+k]))return 2;
++ }
++ return 0;
++}
++
++/* The caller validated the immutable stencil after receive-slot remapping.
++ * Dynamic donor finiteness and positive-channel screens stay in halo_sync. */
++int cube_yy_halo_ordered8_prepared(int nt,int ldr,int ldw,const int *terms,
++ const int *reference,const double *weight,const double *samples,const int *positive,
++ double *result,int *limited){
++ *limited=0;
++ for(int h=0;h<nt;++h){
++  const int d=terms[h];const int *r=reference+(size_t)h*ldr;
++  const double *w=weight+(size_t)h*ldw;double *out=result+(size_t)h*8;
++  if(d==1){memcpy(out,samples+(size_t)(r[0]-1)*8,8*sizeof(double));continue;}
++  __m256d lo=_mm256_setzero_pd(),hi=lo;
++  for(int k=0;k<d;++k){
++   const double *p=samples+(size_t)(r[k]-1)*8;const __m256d a=_mm256_set1_pd(w[k]);
++   lo=_mm256_add_pd(lo,_mm256_mul_pd(a,_mm256_loadu_pd(p)));
++   hi=_mm256_add_pd(hi,_mm256_mul_pd(a,_mm256_loadu_pd(p+4)));
++  }
++  _mm256_storeu_pd(out,lo);_mm256_storeu_pd(out+4,hi);
++  for(int z=0;z<8;++z)if(positive[z]&&out[z]<=0.){
++   double minimum=samples[(size_t)(r[0]-1)*8+z];
++   for(int k=1;k<d;++k){double x=samples[(size_t)(r[k]-1)*8+z];if(x<minimum)minimum=x;}
++   out[z]=minimum;++*limited;
++  }
++ }
++ return 0;
++}
++
++int cube_yy_halo_ordered8(int nt,int nd,int ldr,int ldw,const int *terms,
++ const int *reference,const double *weight,const double *samples,const int *positive,
++ double *result,int *limited){
++ if(!samples||!positive||!result||!limited)return 2;
++ *limited=0;
++ const int status=cube_yy_halo_ordered8_validate(nt,nd,ldr,ldw,terms,reference,weight);
++ if(status)return status;
++ return cube_yy_halo_ordered8_prepared(nt,ldr,ldw,terms,reference,weight,samples,positive,result,limited);
++}
+--- /dev/null
++++ b/event128/compiled/reference_scatter.c
+@@ -0,0 +1,19 @@
++#include <stddef.h>
++
++void cube_yy_scatter_quadrature(int points, const int *restrict sites,
++    const double *restrict floor, const double *restrict raw,
++    double *restrict full, double *restrict pressure, double *restrict plane)
++{
++    for (int row = 0; row < points; ++row) {
++        const size_t site = (size_t)sites[row];
++        const double *values = raw + 11 * site;
++        double *target = full + 8 * site;
++        const double denominator = values[0] + floor[row];
++        for (int component = 0; component < 5; ++component)
++            plane[(size_t)component*points+row] = target[component] = values[component];
++        for (int component = 5; component < 8; ++component)
++            plane[(size_t)component*points+row] = target[component] = values[component] / denominator;
++        for (int component = 0; component < 3; ++component)
++            pressure[3*site+component] = values[8+component];
++    }
++}
+--- /dev/null
++++ b/event128/compiled/reference_taylor.c
+@@ -0,0 +1,320 @@
++#include <immintrin.h>
++#include <math.h>
++#include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
++
++struct bank {
++    int count;
++    const int *active;
++    const double *coefficients;
++};
++
++enum { taylor_degree = 6 };
++static const double half_interval = 16.;
++
++
++struct taylor_bank {
++    double anchor;
++    double *coefficient;
++};
++
++static void prepare_taylor(struct taylor_bank *cache, const struct bank *bank, double anchor, double spin_rate)
++{
++    double weight[taylor_degree + 1][21] = {{1.}};
++    for (int harmonic = 1; harmonic <= 10; ++harmonic) {
++        const int cosine = 2 * harmonic - 1;
++        const int sine = cosine + 1;
++        const double angle = harmonic * (spin_rate * anchor);
++        double c = cos(angle);
++        double s = sin(angle);
++        for (int power = 0; power <= taylor_degree; ++power) {
++            weight[power][cosine] = c;
++            weight[power][sine] = s;
++            const double factor = harmonic * spin_rate * half_interval / (power + 1);
++            const double next_c = -s * factor;
++            s = c * factor;
++            c = next_c;
++        }
++    }
++    const size_t blocks = ((size_t)bank->count + 31) / 32;
++    for (size_t block = 0; block < blocks; ++block) {
++        double *dst = cache->coefficient + block * 32 * (taylor_degree + 1);
++        const double *src = bank->coefficients + block * 32 * 21;
++        memset(dst, 0, 32 * (taylor_degree + 1) * sizeof *dst);
++        if (!bank->active[block]) continue;
++        for (int power = 0; power <= taylor_degree; ++power) {
++            double *coeff = dst + 32 * power;
++            for (int harmonic = 0; harmonic < 21; ++harmonic) {
++                const double scale = weight[power][harmonic];
++                for (int lane = 0; lane < 32; ++lane)
++                    coeff[lane] += scale * src[32 * harmonic + lane];
++            }
++        }
++    }
++    cache->anchor = anchor;
++}
++
++static void evaluate_taylor(struct taylor_bank *cache, const struct bank *bank,
++                            double time, double spin_rate, double *out)
++{
++    if (!isfinite(cache->anchor) || fabs(time - cache->anchor) > half_interval) {
++        double anchor = (floor(time / (2 * half_interval)) * 2 + 1) * half_interval;
++        prepare_taylor(cache, bank, anchor, spin_rate);
++    }
++    const double x = (time - cache->anchor) / half_interval;
++    const size_t blocks = ((size_t)bank->count + 31) / 32;
++    for (size_t block = 0; block < blocks; ++block) {
++        const size_t base = block * 32;
++        const int remaining = bank->count - (int)base;
++        const int lanes = remaining < 32 ? remaining : 32;
++        if (!bank->active[block]) {
++            memset(out + base, 0, lanes * sizeof *out);
++            continue;
++        }
++        const double *coeff = cache->coefficient + block * 32 * (taylor_degree + 1);
++        for (int lane = 0; lane < lanes; ++lane) {
++            double result = coeff[32 * taylor_degree + lane];
++            for (int power = taylor_degree - 1; power >= 0; --power)
++                result = result * x + coeff[32 * power + lane];
++            out[base + lane] = result;
++        }
++    }
++}
++
++static void evaluate_taylor_pair(struct taylor_bank *cache, const struct bank *bank,
++                                 double time,double future,double spin_rate,double *current,double *next)
++{
++    if (!isfinite(cache->anchor) || fabs(time-cache->anchor)>half_interval) {
++        double anchor=(floor(time/(2*half_interval))*2+1)*half_interval;
++        prepare_taylor(cache,bank,anchor,spin_rate);
++    }
++    if (fabs(future-cache->anchor)>half_interval) {
++        evaluate_taylor(cache,bank,time,spin_rate,current);
++        evaluate_taylor(cache,bank,future,spin_rate,next);
++        return;
++    }
++    const double x=(time-cache->anchor)/half_interval;
++    const double y=(future-cache->anchor)/half_interval;
++    const __m256d w=_mm256_set1_pd(x);
++    const __m256d z=_mm256_set1_pd(y);
++    const size_t blocks=((size_t)bank->count+31)/32;
++    for (size_t block=0;block<blocks;++block) {
++        const size_t base=block*32;
++        const int remaining=bank->count-(int)base;
++        const int lanes=remaining<32 ? remaining : 32;
++        if (!bank->active[block]) {
++            memset(current+base,0,lanes*sizeof *current);
++            memset(next+base,0,lanes*sizeof *next);
++            continue;
++        }
++        const double *coef=cache->coefficient+block*32*(taylor_degree+1);
++        int lane=0;
++        for (;lane+4<=lanes;lane+=4) {
++            __m256d first=_mm256_loadu_pd(coef+32*taylor_degree+lane);
++            __m256d second=first;
++            for (int power=taylor_degree-1;power>=0;--power) {
++                const __m256d c=_mm256_loadu_pd(coef+32*power+lane);
++                first=_mm256_add_pd(_mm256_mul_pd(first,w),c);
++                second=_mm256_add_pd(_mm256_mul_pd(second,z),c);
++            }
++            _mm256_storeu_pd(current+base+lane,first);
++            _mm256_storeu_pd(next+base+lane,second);
++        }
++        for (;lane<lanes;++lane) {
++            double first=coef[32*taylor_degree+lane],second=first;
++            for (int power=taylor_degree-1;power>=0;--power) {
++                const double c=coef[32*power+lane];
++                first=first*x+c;
++                second=second*y+c;
++            }
++            current[base+lane]=first;
++            next[base+lane]=second;
++        }
++    }
++}
++
++enum { first_narrow_power = 4, block_size = 32 };
++
++struct mixed_block {
++    double low[first_narrow_power][block_size];
++    float high[taylor_degree + 1 - first_narrow_power][block_size];
++};
++
++struct mixed_bank {
++    double anchor;
++    struct mixed_block *blocks;
++};
++
++static void prepare_mixed(struct mixed_bank *cache, const struct bank *bank, double anchor, double spin_rate)
++{
++    double weight[taylor_degree + 1][21] = {{1.}};
++    for (int harmonic = 1; harmonic <= 10; ++harmonic) {
++        const int cosine = 2 * harmonic - 1;
++        const double angle = harmonic * (spin_rate * anchor);
++        double c = cos(angle), s = sin(angle);
++        for (int power = 0; power <= taylor_degree; ++power) {
++            weight[power][cosine] = c;
++            weight[power][cosine+1] = s;
++            const double factor = harmonic * spin_rate * half_interval / (power + 1);
++            const double next_c = -s * factor;
++            s = c * factor;
++            c = next_c;
++        }
++    }
++    const size_t blocks = ((size_t)bank->count + block_size - 1) / block_size;
++    for (size_t block = 0; block < blocks; ++block) {
++        if (!bank->active[block]) continue;
++        struct mixed_block *dst = cache->blocks + block;
++        const double *src = bank->coefficients + block * block_size * 21;
++        for (int power = 0; power <= taylor_degree; ++power) {
++            double scratch[block_size];
++            double *coeff = power < first_narrow_power ? dst->low[power] : scratch;
++            memset(coeff,0,block_size*sizeof *coeff);
++            for (int harmonic = 0; harmonic < 21; ++harmonic) {
++                const double scale = weight[power][harmonic];
++                for (int lane = 0; lane < block_size; ++lane)
++                    coeff[lane] += scale * src[block_size * harmonic + lane];
++            }
++            if (power >= first_narrow_power)
++                for (int lane = 0; lane < block_size; ++lane)
++                    dst->high[power-first_narrow_power][lane] = (float)coeff[lane];
++        }
++    }
++    cache->anchor = anchor;
++}
++
++static void evaluate_mixed_pair(struct mixed_bank *cache, const struct bank *bank,
++                                double time, double future, double spin_rate, double *current, double *next)
++{
++    if (!isfinite(cache->anchor) || fabs(time-cache->anchor)>half_interval)
++        prepare_mixed(cache,bank,(floor(time/(2*half_interval))*2+1)*half_interval,spin_rate);
++    if (fabs(future-cache->anchor)>half_interval) {
++        evaluate_mixed_pair(cache,bank,time,time,spin_rate,current,current);
++        evaluate_mixed_pair(cache,bank,future,future,spin_rate,next,next);
++        return;
++    }
++    const double x = (time-cache->anchor)/half_interval;
++    const double y = (future-cache->anchor)/half_interval;
++    const __m256d vx = _mm256_set1_pd(x), vy = _mm256_set1_pd(y);
++    const size_t blocks = ((size_t)bank->count + block_size - 1) / block_size;
++    for (size_t block = 0; block < blocks; ++block) {
++        const size_t base = block*block_size;
++        const int remaining = bank->count - (int)base;
++        const int lanes = remaining < block_size ? remaining : block_size;
++        if (!bank->active[block]) {
++            memset(current+base,0,lanes*sizeof *current);
++            memset(next+base,0,lanes*sizeof *next);
++            continue;
++        }
++        const struct mixed_block *coeff = cache->blocks + block;
++        int lane = 0;
++        for (; lane + 4 <= lanes; lane += 4) {
++            __m256d first = _mm256_cvtps_pd(_mm_loadu_ps(coeff->high[2]+lane));
++            __m256d second = first;
++            for (int power = 1; power >= 0; --power) {
++                const __m256d c = _mm256_cvtps_pd(_mm_loadu_ps(coeff->high[power]+lane));
++                first = _mm256_add_pd(_mm256_mul_pd(first,vx),c);
++                second = _mm256_add_pd(_mm256_mul_pd(second,vy),c);
++            }
++            for (int power = first_narrow_power-1; power >= 0; --power) {
++                const __m256d c = _mm256_loadu_pd(coeff->low[power]+lane);
++                first = _mm256_add_pd(_mm256_mul_pd(first,vx),c);
++                second = _mm256_add_pd(_mm256_mul_pd(second,vy),c);
++            }
++            _mm256_storeu_pd(current+base+lane,first);
++            _mm256_storeu_pd(next+base+lane,second);
++        }
++        for (; lane < lanes; ++lane) {
++            double first=coeff->high[2][lane], second=first;
++            for (int power=1;power>=0;--power) {
++                first=first*x+coeff->high[power][lane];
++                second=second*y+coeff->high[power][lane];
++            }
++            for (int power=first_narrow_power-1;power>=0;--power) {
++                first=first*x+coeff->low[power][lane];
++                second=second*y+coeff->low[power][lane];
++            }
++            current[base+lane]=first;
++            next[base+lane]=second;
++        }
++    }
++}
++
++static struct mixed_bank mixed_banks[4];
++static const double *mixed_source[4];
++static int mixed_count[4];
++
++static int use_mixed_taylor(void)
++{
++    static int mode = -1;
++    if (mode < 0) {
++        const char *setting = getenv("CUBE_REFERENCE_TAYLOR");
++        mode = setting && strcmp(setting,"3")==0;
++    }
++    return mode;
++}
++
++static int run_mixed_taylor(int slot, int count, const double *a, const int *active,
++                            double time, double next, double spin_rate, double *out, double *future)
++{
++    struct mixed_bank *cache = mixed_banks + slot;
++    if (!cache->blocks) {
++        const size_t blocks = ((size_t)count + block_size - 1) / block_size;
++        cache->blocks = malloc(blocks * sizeof *cache->blocks);
++        if (!cache->blocks) return 1;
++        cache->anchor = NAN;
++        mixed_source[slot] = a;
++        mixed_count[slot] = count;
++        if (slot==0) puts("MIXED_TAYLOR coefficients active");
++    }
++    if (mixed_source[slot]!=a || mixed_count[slot]!=count) return 1;
++    const struct bank bank = {count, active, a};
++    evaluate_mixed_pair(cache,&bank,time,next,spin_rate,out,future);
++    return 0;
++}
++
++static struct taylor_bank banks[4];
++static const double *bank_source[4];
++static int bank_count[4];
++int cube_yy_reference_taylor(int slot, int count, const double *a, const int *active,
++                              double time, double spin_rate, double *output)
++{
++    if (slot < 0 || slot >= 4 || count < 1 || !isfinite(time) ||
++        !isfinite(spin_rate) || fabs(spin_rate) > 1.46e-4) return 1;
++    if (use_mixed_taylor()) return run_mixed_taylor(slot,count,a,active,time,time,spin_rate,output,output);
++    struct taylor_bank *cache = banks + slot;
++    if (cache->coefficient == NULL) {
++        const size_t blocks = ((size_t)count + 31) / 32;
++        cache->coefficient = malloc(blocks * 32 * (taylor_degree + 1) * sizeof *cache->coefficient);
++        if (cache->coefficient == NULL) return 1;
++        cache->anchor = NAN;
++        bank_source[slot] = a;
++        bank_count[slot] = count;
++    }
++    if (a != bank_source[slot] || count != bank_count[slot]) return 1;
++    const struct bank bank = {count, active, a};
++    evaluate_taylor(cache, &bank, time, spin_rate, output);
++    return 0;
++}
++
++int cube_yy_reference_taylor_pair(int slot, int count, const double *a, const int *active,
++                              double time, double next, double spin_rate, double *output, double *future)
++{
++    if (slot < 0 || slot >= 4 || count < 1 || !isfinite(time) || !isfinite(next) ||
++        !isfinite(spin_rate) || fabs(spin_rate) > 1.46e-4) return 1;
++    if (use_mixed_taylor()) return run_mixed_taylor(slot,count,a,active,time,next,spin_rate,output,future);
++    struct taylor_bank *cache = banks + slot;
++    if (cache->coefficient == NULL) {
++        const size_t blocks = ((size_t)count + 31) / 32;
++        cache->coefficient = malloc(blocks * 32 * (taylor_degree + 1) * sizeof *cache->coefficient);
++        if (cache->coefficient == NULL) return 1;
++        cache->anchor = NAN;
++        bank_source[slot] = a;
++        bank_count[slot] = count;
++    }
++    if (a != bank_source[slot] || count != bank_count[slot]) return 1;
++    const struct bank bank = {count, active, a};
++    evaluate_taylor_pair(cache, &bank, time, next, spin_rate, output, future);
++    return 0;
++}
+--- /dev/null
++++ b/event128/compiled/staggered_routes.f90
+@@ -0,0 +1,172 @@
++module staggered_routes
++ use iso_fortran_env,only:real64
++ use mpi_f08
++ use lfm_cube_topology,only:cube_layout,cube_rank
++ implicit none
++ private
++ public :: staggered_route
++
++ type staggered_route
++   private
++   type(MPI_Comm)::comm=MPI_COMM_NULL
++   type(MPI_Request),allocatable::requests(:)
++   integer,allocatable::local_sources(:),local_targets(:)
++   integer::shape(4)=0,fields=1
++   real(real64),pointer,contiguous::send(:)=>null(),recv(:)=>null()
++ contains
++   procedure :: init
++   procedure :: exchange
++   procedure :: close
++ end type
++
++contains
++ pure integer function flat(idx,d,g,ext)
++   integer,intent(in)::idx(3),d,g,ext(3)
++   integer::x(3)
++   x=idx-(1-g)
++   flat=1+x(1)+ext(1)*(x(2)+ext(2)*(x(3)+ext(3)*(d-1)))
++ end function
++
++ subroutine init(self,layout,g,comm,fields)
++   class(staggered_route),intent(inout)::self
++   type(cube_layout),intent(in)::layout
++   integer,intent(in)::g,fields
++   type(MPI_Comm),intent(in)::comm
++   integer,allocatable::owners(:),source(:),target(:),requested(:),cursor(:)
++   integer::n(3),ext(3),i,j,k,d,axis,idx(3),donor(3),coord(3),peer,nt,entry,slot,st,ranks,nrequests,rank
++   integer,allocatable::sc(:),rc(:),sd(:),rd(:)
++   real(real64),pointer,contiguous,asynchronous::send(:),recv(:)
++   if(self%comm/=MPI_COMM_NULL) error stop 'previous staggered route is still open'
++   if(fields/=1.and.fields/=2) error stop 'staggered route field count'
++   self%fields=fields
++   call MPI_Comm_dup(comm,self%comm,st)
++   if(st/=MPI_SUCCESS) error stop 'staggered communicator'
++   call MPI_Comm_size(self%comm,ranks,st)
++   call MPI_Comm_rank(self%comm,rank,st)
++   if(rank/=layout%rank.or.g<1.or.any(layout%local<g+1)) error stop 'invalid staggered layout'
++   n=layout%local
++   ext=n+2*g
++   self%shape=[ext,3]
++   allocate(owners(3*product(ext)),source(3*product(ext)),target(3*product(ext)))
++   allocate(sc(ranks),rc(ranks),sd(ranks),rd(ranks),cursor(ranks))
++   sc=0;nt=0
++   do d=1,3
++     do k=1-g,n(3)+g
++       do j=1-g,n(2)+g
++         do i=1-g,n(1)+g
++           idx=[i,j,k];donor=idx;coord=layout%coord
++           ! Each reverse step changes only its own axis. A low normal
++           ! face includes index 1, which its low-side peer owns.
++           do axis=3,1,-1
++             if(idx(axis)<=merge(1,0,d==axis).and.coord(axis)>0)then
++               coord(axis)=coord(axis)-1;donor(axis)=donor(axis)+n(axis)
++             else if(idx(axis)>n(axis).and.coord(axis)<layout%dims(axis)-1)then
++               coord(axis)=coord(axis)+1;donor(axis)=donor(axis)-n(axis)
++             endif
++           enddo
++           if(all(coord==layout%coord))cycle
++           peer=cube_rank(layout%face,coord,layout%dims)+1
++           if(peer<1.or.peer>ranks) error stop 'staggered owner rank'
++           nt=nt+1
++           sc(peer)=sc(peer)+1
++           owners(nt)=peer;source(nt)=flat(donor,d,g,ext);target(nt)=flat(idx,d,g,ext)
++         enddo
++       enddo
++     enddo
++   enddo
++   call MPI_Alltoall(sc,1,MPI_INTEGER,rc,1,MPI_INTEGER,self%comm,st)
++   if(st/=MPI_SUCCESS) error stop 'staggered counts'
++   sd(1)=0;rd(1)=0
++   do peer=2,ranks
++     sd(peer)=sd(peer-1)+sc(peer-1)
++     rd(peer)=rd(peer-1)+rc(peer-1)
++   enddo
++   allocate(requested(nt),self%local_targets(nt),self%local_sources(sum(rc)))
++   cursor=sd
++   do entry=1,nt
++     peer=owners(entry)
++     slot=cursor(peer)+1;cursor(peer)=slot
++     requested(slot)=source(entry);self%local_targets(slot)=target(entry)
++   enddo
++   call MPI_Alltoallv(requested,sc,sd,MPI_INTEGER,self%local_sources,rc,rd,MPI_INTEGER,self%comm,st)
++   if(st/=MPI_SUCCESS) error stop 'staggered source indices'
++   allocate(self%recv(fields*nt),self%send(fields*sum(rc)))
++   send=>self%send;recv=>self%recv
++   allocate(self%requests(count(rc>0)+count(sc>0)))
++   nrequests=0
++   do peer=1,ranks
++     if(sc(peer)==0) cycle
++     nrequests=nrequests+1
++     call MPI_Recv_init(recv(fields*sd(peer)+1:),fields*sc(peer),MPI_DOUBLE_PRECISION,peer-1,1,self%comm,self%requests(nrequests),st)
++     if(st/=MPI_SUCCESS) error stop 'staggered receive init'
++   enddo
++   do peer=1,ranks
++     if(rc(peer)==0) cycle
++     nrequests=nrequests+1
++     call MPI_Send_init(send(fields*rd(peer)+1:),fields*rc(peer),MPI_DOUBLE_PRECISION,peer-1,1,self%comm,self%requests(nrequests),st)
++     if(st/=MPI_SUCCESS) error stop 'staggered send init'
++   enddo
++ end subroutine
++
++ subroutine exchange(self,values,profile,predictor)
++   class(staggered_route),intent(inout)::self
++   real(real64),target,contiguous,intent(inout)::values(:,:,:,:)
++   real(real64),optional,intent(inout)::profile(3)
++   real(real64),target,contiguous,optional,intent(inout)::predictor(:,:,:,:)
++   real(real64)::tick
++   real(real64),pointer,contiguous::array(:),second(:)
++   real(real64),pointer,contiguous,asynchronous::send(:),recv(:)
++   integer::i,st,nrequests
++   if(any(shape(values)/=self%shape)) error stop 'staggered array shape changed'
++   if((self%fields==2).neqv.present(predictor)) error stop 'staggered route predictor'
++   if(present(predictor))then
++     if(any(shape(predictor)/=self%shape)) error stop 'staggered predictor shape'
++     second(1:size(predictor))=>predictor
++   endif
++   tick=MPI_Wtime()
++   array(1:size(values))=>values
++   send=>self%send;recv=>self%recv
++   if(present(predictor))then
++     do i=1,size(self%local_sources)
++       send(2*i-1)=array(self%local_sources(i))
++       send(2*i)=second(self%local_sources(i))
++     enddo
++   else
++     do i=1,size(self%local_sources)
++       send(i)=array(self%local_sources(i))
++     enddo
++   endif
++   if(present(profile)) profile(1)=profile(1)+MPI_Wtime()-tick
++   tick=MPI_Wtime()
++   nrequests=size(self%requests)
++   call MPI_Startall(nrequests,self%requests,st)
++   if(st/=MPI_SUCCESS) error stop 'staggered start'
++   call MPI_Waitall(nrequests,self%requests,MPI_STATUSES_IGNORE,st)
++   if(st/=MPI_SUCCESS) error stop 'staggered wait'
++   if(present(profile)) profile(2)=profile(2)+MPI_Wtime()-tick
++   tick=MPI_Wtime()
++   if(present(predictor))then
++     do i=1,size(self%local_targets)
++       array(self%local_targets(i))=recv(2*i-1)
++       second(self%local_targets(i))=recv(2*i)
++     enddo
++   else
++     do i=1,size(self%local_targets)
++       array(self%local_targets(i))=recv(i)
++     enddo
++   endif
++   if(present(profile)) profile(3)=profile(3)+MPI_Wtime()-tick
++ end subroutine
++
++ subroutine close(self)
++   class(staggered_route),intent(inout)::self
++   integer::i,st
++   do i=1,size(self%requests)
++     call MPI_Request_free(self%requests(i),st)
++     if(st/=MPI_SUCCESS) error stop 'staggered request release'
++   enddo
++   deallocate(self%requests,self%send,self%recv,self%local_sources,self%local_targets)
++   call MPI_Comm_free(self%comm,st)
++   if(st/=MPI_SUCCESS) error stop 'staggered communicator release'
++ end subroutine
++end module
+--- a/event128/inherited/prepared_magnetic_wall/prepared_magnetic_wall.c
++++ b/event128/inherited/prepared_magnetic_wall/prepared_magnetic_wall.c
+@@ -32,6 +32,8 @@
+   double signature[5];
+   point_plan *points;
+   double *spatial,*terms;
++  double *series_coefficient,*series_current,*series_previous;
++  double series_time,series_old_time;
+   size_t term_stride;int term_count;
+   int term_n[SH_N_MAX*(SH_N_MAX+1)/2],term_m[SH_N_MAX*(SH_N_MAX+1)/2];
+   double term_g[SH_N_MAX*(SH_N_MAX+1)/2],term_h[SH_N_MAX*(SH_N_MAX+1)/2];
+@@ -122,6 +124,112 @@
+   p->next=(slot+1)&3u;if(p->used<4)++p->used;++w->evaluations;
+   return 0;
+ }
++/* Fixed geometry permits a Fourier expansion of the rotating wall flux. */
++static void wall_series_weights(double time, double omega, int degree, double *weight)
++{
++    const double phase = omega * time;
++    weight[0] = 1.0;
++    for (int m = 1; m <= degree; ++m) {
++        weight[2*m-1] = cos(m * phase);
++        weight[2*m] = sin(m * phase);
++    }
++}
++
++static int fit_wall_series(wall_plan *plan, double *coefficient)
++{
++    const int degree = plan->degree;
++    const int terms = 2*degree+1;
++    const size_t points = plan->count;
++    const double omega = plan->signature[3];
++    const double period = 2*acos(-1.0)/omega;
++    memset(coefficient, 0, sizeof(*coefficient)*terms*points);
++    for (int epoch = 0; epoch < terms; ++epoch) {
++        const double time = period*epoch/terms;
++        double weight[2*SH_N_MAX+1];
++        wall_series_weights(time,omega,degree,weight);
++        weight[0] = 1.0/terms;
++        for (int term = 1; term < terms; ++term) weight[term] *= 2.0/terms;
++        for (size_t point = 0; point < points; ++point) {
++            double flux;
++            if (prepared_flux(plan,point,time,&flux)) return 1;
++            for (int term = 0; term < terms; ++term)
++                coefficient[term*points+point] += flux*weight[term];
++        }
++    }
++    return 0;
++}
++
++static void evaluate_wall_series(const wall_plan *plan, const double *coefficient, double time, double *flux)
++{
++    const int terms = 2*plan->degree+1;
++    const size_t points = plan->count;
++    double weight[2*SH_N_MAX+1];
++    wall_series_weights(time,plan->signature[3],plan->degree,weight);
++    memcpy(flux,coefficient,sizeof(*flux)*points);
++    for (int term = 1; term < terms; ++term) {
++        const double *column = coefficient+term*points;
++        for (size_t point = 0; point < points; ++point)
++            flux[point] += weight[term]*column[point];
++    }
++}
++
++int cube_yy_enable_wall_series(void)
++{
++    wall_plan *p = active_inner_plan;
++    if (!p || !p->points || p->series_coefficient || p->degree != 5) return 1;
++    const size_t bytes = p->count*sizeof(double);
++    double *coefficient = malloc((2*p->degree+1)*bytes);
++    double *current = malloc(bytes), *previous = malloc(bytes);
++    if (!coefficient || !current || !previous || fit_wall_series(p,coefficient)) {
++        free(coefficient); free(current); free(previous);
++        return 2;
++    }
++    static const double epochs[] = {0.,0.173456789,7200.0050561318985,10800.,
++                                   21600.104527889976,32400.,43199.823456789,43200.};
++    double peak = 0.0, error = 0.0;
++    for (size_t k = 0; k < sizeof(epochs)/sizeof(epochs[0]); ++k) {
++        evaluate_wall_series(p,coefficient,epochs[k],current);
++        for (size_t point = 0; point < p->count; ++point) {
++            double original;
++            if (prepared_flux(p,point,epochs[k],&original) || !isfinite(current[point])) {
++                free(coefficient); free(current); free(previous);
++                return 3;
++            }
++            peak = fmax(peak,fabs(original));
++            error = fmax(error,fabs(original-current[point]));
++        }
++    }
++    if (error > 5.e-13*peak) {
++        free(coefficient); free(current); free(previous);
++        return 4;
++    }
++    p->series_coefficient = coefficient;
++    p->series_current = current;
++    p->series_previous = previous;
++    p->series_time = NAN;
++    p->series_old_time = NAN;
++    printf("EARTH128_WALL_SERIES peak-relative verification %.17g\n",peak > 0.0 ? error/peak : 0.0);
++    return 0;
++}
++
++static void current_series_flux(wall_plan *p,double time,double dt_old,int previous)
++{
++    const double old_time = time-dt_old;
++    if (time != p->series_time) {
++        if (old_time == p->series_time) {
++            double *swap = p->series_previous;
++            p->series_previous = p->series_current;
++            p->series_current = swap;
++            p->series_old_time = old_time;
++        }
++        evaluate_wall_series(p,p->series_coefficient,time,p->series_current);
++        p->series_time = time;
++    }
++    if (previous && old_time != p->series_old_time) {
++        evaluate_wall_series(p,p->series_coefficient,old_time,p->series_previous);
++        p->series_old_time = old_time;
++    }
++}
+ static void touch_local_pages(void *memory,size_t bytes) {
+  if(!bytes)return;volatile unsigned char *p=memory;
+  for(size_t i=0;i<bytes;i+=4096)p[i]=0;p[bytes-1]=0;
+@@ -225,7 +333,8 @@
+   if(active_inner_plan==p)active_inner_plan=NULL;
+   fprintf(stdout,"FOUR_SLOT_EXACT_WALL_COUNTS points=%zu evaluations=%llu hits=%llu\n",p->count,(unsigned long long)p->evaluations,(unsigned long long)p->hits);
+   __real_cube_yy_magnetic_wall_destroy(p->original);
+-  free(p->points);free(p->spatial);free(p->terms);free(p);
++  free(p->points);free(p->spatial);free(p->terms);
++  free(p->series_coefficient);free(p->series_current);free(p->series_previous);free(p);
+ }
+ int __wrap_cube_yy_magnetic_wall_create(int nj,int nk,int ng,const double *vertices,
+     const double *vectors,const double *norms,void **handle) {
+@@ -263,16 +372,25 @@
+   if(!w||!bf||ni<1||!isfinite(time)||!isfinite(dt_old)||
+      !isfinite(predictor_factor)||predictor_factor<0.||
+      (predictor_factor>0.&&dt_old<=0.)||100.*norm_config.x_Norm!=w->length_cm)return 1;
++  const double *here = NULL, *before = NULL;
++  if (p->series_coefficient) {
++    current_series_flux(p,time,dt_old,predictor_factor>0.0);
++    here = p->series_current;
++    if (predictor_factor>0.0) before = p->series_previous;
++  } else if (p==distributed_plan) {
++    if (distributed_current_ready && distributed_time==time) here = distributed_current;
++    if (distributed_previous_ready && distributed_old_time==time-dt_old) before = distributed_previous;
++  }
+   const int ni_full=ni+2*w->ng,nj_full=w->nj+2*w->ng,nk_full=w->nk+2*w->ng;
+   for(int d=0;d<3;++d)for(int k=0;k<nk_full;++k)for(int j=0;j<nj_full;++j){
+     const size_t si=cube_yy_wall_index(w,w->ng,j,k,d);
+     const cube_yy_wall_face *src=&w->face[si];
+     const size_t source=w->ng+(size_t)ni_full*(j+nj_full*(k+nk_full*d));
+     double src_planet,src_old=0.;
+-    if(p==distributed_plan&&distributed_current_ready&&distributed_time==time)src_planet=distributed_current[si];
++    if(here)src_planet=here[si];
+     else if(prepared_flux(p,si,time,&src_planet))return 2;
+     if(predictor_factor>0.){
+-      if(p==distributed_plan&&distributed_previous_ready&&distributed_old_time==time-dt_old)src_old=distributed_previous[si];
++      if(before)src_old=before[si];
+       else if(prepared_flux(p,si,time-dt_old,&src_old))return 2;
+       src_planet=(1.+predictor_factor)*src_planet-predictor_factor*src_old;
+     }
+@@ -282,10 +400,10 @@
+       const size_t gi=cube_yy_wall_index(w,i,j,k,d);
+       const cube_yy_wall_face *ghost=&w->face[gi];
+       double ghost_planet,ghost_old=0.;
+-      if(p==distributed_plan&&distributed_current_ready&&distributed_time==time)ghost_planet=distributed_current[gi];
++      if(here)ghost_planet=here[gi];
+       else if(prepared_flux(p,gi,time,&ghost_planet))return 2;
+       if(predictor_factor>0.){
+-        if(p==distributed_plan&&distributed_previous_ready&&distributed_old_time==time-dt_old)ghost_old=distributed_previous[gi];
++        if(before)ghost_old=before[gi];
+         else if(prepared_flux(p,gi,time-dt_old,&ghost_old))return 2;
+         ghost_planet=(1.+predictor_factor)*ghost_planet-predictor_factor*ghost_old;
+       }
+--- a/event128/native/lfm_cube_contracts/lfm_cube_mpi.f90
++++ b/event128/native/lfm_cube_contracts/lfm_cube_mpi.f90
+@@ -3,6 +3,7 @@
+ ! A canonical owner supplies a single value (no post-CT magnetic averaging).
+ module lfm_cube_mpi
+   use iso_fortran_env,only:real64,int64
++  use iso_c_binding,only:c_double,c_int
+   use, intrinsic :: ieee_arithmetic,only:ieee_is_finite
+   use mpi_f08
+   use lfm_cube_topology
+@@ -10,6 +11,13 @@
+   implicit none
+   private
+   public :: cube_shared_plan, cube_halo_plan, polynomial_weights
++  type direct_shared_route
++    type(MPI_Comm)::comm=MPI_COMM_NULL
++    integer,allocatable::sc(:),rc(:),sd(:),rd(:),src(:),dst(:)
++    real(real64),allocatable::send(:),recv(:)
++    type(direct_shared_route),pointer::next=>null()
++  end type
++  type(direct_shared_route),pointer,save::direct_routes=>null()
+   type cube_shared_plan
+     type(MPI_Comm) :: comm=MPI_COMM_NULL
+     integer :: entries=0,received=0,ranks=0,kind=0,components=1
+@@ -34,6 +42,9 @@
+     ! States are Cartesian cell averages, not face-normal CT fluxes.
+     type(MPI_Comm) :: comm=MPI_COMM_NULL
+     type(cube_layout) :: layout
++    logical,private :: ordered=.false.
++    integer,private :: ordered_calls=0
++    real(real64),allocatable,private :: ordered_values(:,:)
+     integer :: ng=0,nvars=0,targets=0,donors=0,received=0
+     integer,allocatable :: index(:,:),reference(:,:),terms(:),permutation(:),local_donor(:,:)
+     integer,allocatable :: sc(:),rc(:),sd(:),rd(:),scv(:),rcv(:),sdv(:),rdv(:)
+@@ -45,16 +56,35 @@
+     procedure :: sync => halo_sync
+     procedure :: close => halo_close
+   end type
++  interface
++    integer(c_int) function halo_validate(nt,nd,ldr,ldw,terms,reference,weight) bind(C,name='cube_yy_halo_ordered8_validate')
++      import c_int,c_double
++      integer(c_int),value::nt,nd,ldr,ldw
++      integer(c_int),intent(in)::terms(*),reference(*)
++      real(c_double),intent(in)::weight(*)
++    end function
++    integer(c_int) function halo_ordered8(nt,ldr,ldw,terms,reference,weight,samples,positive,result,limited) &
++      bind(C,name='cube_yy_halo_ordered8_prepared')
++      import c_int,c_double
++      integer(c_int),value::nt,ldr,ldw
++      integer(c_int),intent(in)::terms(*),reference(*),positive(*)
++      real(c_double),intent(in)::weight(*),samples(*)
++      real(c_double),intent(out)::result(*)
++      integer(c_int),intent(out)::limited
++    end function
++  end interface
+ contains
+-  subroutine halo_init(p,layout,meridian,ng,nvars,comm,status)
++  subroutine halo_init(p,layout,meridian,ng,nvars,comm,status,ordered)
+     class(cube_halo_plan),intent(out)::p
+     type(cube_layout),intent(in)::layout
+     type(cube_meridian),intent(in)::meridian
+     integer,intent(in)::ng,nvars
+     type(MPI_Comm),intent(in)::comm
+     integer,intent(out)::status
++    logical,optional,intent(in)::ordered
+     integer,allocatable::cells(:,:),owners(:),cursor(:),packed(:,:),incoming(:,:)
+-    integer::st,bad,i,q,pos,ranks,local(3),owner
++    integer::st,bad,i,q,pos,ranks,local(3),owner,h,d
++    character(1)::setting
+     call build_halo_local(p,layout,meridian,ng,nvars,cells,status)
+     call MPI_Allreduce(status,bad,1,MPI_INTEGER,MPI_MAX,comm,st)
+     status=1
+@@ -90,10 +120,32 @@
+       if(incoming(1,i)/=layout%face.or.any(local<1).or.any(local>layout%local)) bad=1
+       p%local_donor(:,i)=local
+     enddo
++    call get_environment_variable('CUBE_EARTH128_FAST_HALO',setting,status=st)
++    p%ordered=(st==0.and.setting=='1')
++    if(present(ordered)) p%ordered=ordered
++    p%ordered=p%ordered.and.nvars==8.and.p%targets>0
++    if(p%ordered)then
++      if(halo_validate(int(p%targets,c_int),int(p%donors,c_int),int(size(p%reference,1),c_int), &
++        int(size(p%weight,1),c_int),p%terms,p%reference,p%weight)/=0)bad=1
++      if(bad==0)then
++        do i=1,p%donors
++          owners(p%permutation(i))=i
++        enddo
++        do h=1,p%targets
++          d=p%terms(h)
++          p%reference(:d,h)=owners(p%reference(:d,h))
++        enddo
++      endif
++    endif
+     call MPI_Allreduce(bad,q,1,MPI_INTEGER,MPI_MAX,p%comm,st)
+     if(st/=MPI_SUCCESS.or.q/=0) return
+     p%scv=nvars*p%sc;p%rcv=nvars*p%rc;p%sdv=nvars*p%sd;p%rdv=nvars*p%rd
+-    allocate(p%send(nvars*p%received),p%recv(nvars*p%donors),p%samples(nvars,p%donors))
++    allocate(p%send(nvars*p%received),p%samples(nvars,p%donors))
++    if(p%ordered)then
++      allocate(p%ordered_values(nvars,p%targets))
++    else
++      allocate(p%recv(nvars*p%donors))
++    endif
+     status=0
+   end subroutine
+ 
+@@ -246,14 +298,19 @@
+   end subroutine
+ 
+   subroutine halo_sync(p,values,status,bounded,positive,limited)
+-    class(cube_halo_plan),intent(inout)::p
++    class(cube_halo_plan),intent(inout),target::p
+     real(real64),intent(inout)::values(1-p%ng:,1-p%ng:,1-p%ng:,:)
+     integer,intent(out)::status
+     logical,optional,intent(in)::bounded(:),positive(:)
+     integer,optional,intent(out)::limited
+     integer::i,j,k,h,z,st,idx(3),d,count
++    real(real64),pointer,contiguous,asynchronous::samples_buffer(:)
+     logical::need_lo(p%nvars),need_hi(p%nvars)
+     real(real64)::value,lo,hi,tick
++    logical::use_ordered,oracle,words_ok
++    integer(c_int)::ordered_status,ordered_limited,posmask(8)
++    integer::unit,ios,rank
++    character(128)::packet_name
+     status=1;count=0;tick=MPI_Wtime()
+     if(p%comm==MPI_COMM_NULL.or.size(values,4)/=p%nvars) return
+     if(present(bounded)) then
+@@ -277,13 +334,20 @@
+       enddo
+     enddo
+     p%profile_seconds(1)=p%profile_seconds(1)+MPI_Wtime()-tick;tick=MPI_Wtime()
+-    call sparse_values(p%comm,p%scv,p%rcv,p%sdv,p%rdv,p%send,p%recv,.true.,st)
++    if(p%ordered)then
++      samples_buffer(1:p%nvars*p%donors)=>p%samples
++      call sparse_values(p%comm,p%scv,p%rcv,p%sdv,p%rdv,p%send,samples_buffer,.true.,st)
++    else
++      call sparse_values(p%comm,p%scv,p%rcv,p%sdv,p%rdv,p%send,p%recv,.true.,st)
++    endif
+     p%profile_seconds(2)=p%profile_seconds(2)+MPI_Wtime()-tick;tick=MPI_Wtime()
+     if(st/=0) return
+-    do i=1,p%donors
+-      j=p%permutation(i)
+-      p%samples(:,j)=p%recv(p%nvars*(i-1)+1:p%nvars*i)
+-    enddo
++    if(.not.p%ordered)then
++      do i=1,p%donors
++        j=p%permutation(i)
++        p%samples(:,j)=p%recv(p%nvars*(i-1)+1:p%nvars*i)
++      enddo
++    endif
+     p%profile_seconds(3)=p%profile_seconds(3)+MPI_Wtime()-tick;tick=MPI_Wtime()
+     if(.not.all(ieee_is_finite(p%samples))) return
+     ! Unique donors are exactly the union of all target stencils. Check
+@@ -296,6 +360,20 @@
+         endif
+       enddo
+     endif
++    use_ordered=.false.;oracle=.false.
++    if(p%ordered.and..not.any(need_lo).and..not.any(need_hi))then
++      posmask=0
++      if(present(positive))posmask=merge(1_c_int,0_c_int,positive)
++      ordered_status=halo_ordered8(int(p%targets,c_int),int(size(p%reference,1),c_int), &
++        int(size(p%weight,1),c_int),p%terms,p%reference,p%weight,p%samples,posmask,p%ordered_values,ordered_limited)
++      if(ordered_status/=0)return
++      use_ordered=.true.
++      p%ordered_calls=p%ordered_calls+1
++      oracle=p%ordered_calls<=8
++      if(p%ordered_calls>1)oracle=oracle.or.iand(p%ordered_calls,p%ordered_calls-1)==0.or. &
++        iand(p%ordered_calls-1,p%ordered_calls-2)==0
++    endif
++    if(.not.use_ordered.or.oracle)then
+     do h=1,p%targets
+       idx=p%index(:,h);d=p%terms(h)
+       if(d==1) then
+@@ -329,6 +407,41 @@
+         values(idx(1),idx(2),idx(3),z)=value
+       enddo
+     enddo
++    else
++      count=int(ordered_limited)
++      do h=1,p%targets
++        idx=p%index(:,h)
++        do z=1,8
++          values(idx(1),idx(2),idx(3),z)=p%ordered_values(z,h)
++        enddo
++      enddo
++    endif
++    if(use_ordered.and.oracle)then
++      words_ok=count==int(ordered_limited)
++      do h=1,p%targets
++        idx=p%index(:,h)
++        do z=1,8
++          if(transfer(values(idx(1),idx(2),idx(3),z),0_int64)/=transfer(p%ordered_values(z,h),0_int64))words_ok=.false.
++        enddo
++      enddo
++      if(.not.words_ok)then
++        call MPI_Comm_rank(p%comm,rank,st)
++        write(packet_name,'("halo-ordered-mismatch-r",i3.3,"-call",i0,".bin")')rank,p%ordered_calls
++        open(newunit=unit,file=trim(packet_name),access='stream',form='unformatted',status='new',iostat=ios)
++        if(ios==0)then
++          write(unit)'YYHALO24',p%targets,p%donors,size(p%reference,1),size(p%weight,1),count,ordered_limited, &
++            p%terms,p%reference,p%weight,p%samples,posmask
++          do h=1,p%targets
++            idx=p%index(:,h);write(unit)values(idx(1),idx(2),idx(3),:)
++          enddo
++          write(unit)p%ordered_values
++          close(unit)
++        endif
++        status=1;return
++      endif
++      call MPI_Comm_rank(p%comm,rank,st)
++      write(*,*)'ORDERED_HALO_ACTUAL_WORD_PASS rank/call/targets=',rank,p%ordered_calls,p%targets
++    endif
+     p%profile_seconds(4)=p%profile_seconds(4)+MPI_Wtime()-tick
+     if(present(limited)) limited=count
+     status=0
+@@ -459,8 +572,83 @@
+     p%sdv=p%components*p%sd;p%rdv=p%components*p%rd
+     allocate(p%send(p%components*m),p%back(p%components*m), &
+       p%recv(p%components*p%received),p%reply(p%components*p%received))
++    if(p%components==1)then
++      call shared_build_direct(p,st)
++      if(st/=MPI_SUCCESS) return
++    endif
+     status=0
+   end subroutine
++
++  subroutine shared_build_direct(p,status)
++    class(cube_shared_plan),intent(inout)::p
++    integer,intent(out)::status
++    integer::q,i,j,slot,rank
++    type(direct_shared_route),pointer::route
++    character(1)::opt
++    integer,allocatable::source_rank(:),source_slot(:),leader_info(:,:),routes(:,:),requested(:),cursor(:)
++    call get_environment_variable('CUBE_DIRECT_SHARED_SYNC',opt)
++    if(opt/='1')then
++      status=MPI_SUCCESS
++      return
++    endif
++    allocate(route)
++    route%comm=p%comm
++    route%next=>direct_routes
++    direct_routes=>route
++    allocate(source_rank(p%received),source_slot(p%received),leader_info(2,p%received),routes(2,p%entries))
++    do q=1,p%ranks
++      do i=1,p%rc(q)
++        slot=p%rd(q)+i
++        source_rank(slot)=q
++        source_slot(slot)=i
++      enddo
++    enddo
++    do i=1,p%received
++      slot=p%leader(i)
++      leader_info(:,i)=[source_rank(slot),source_slot(slot)]
++    enddo
++    ! Convert each hash-owner receive slot into a position in its
++    ! canonical source rank's original packed entries.
++    call MPI_Alltoallv(leader_info,2*p%rc,2*p%rd,MPI_INTEGER, &
++      routes,2*p%sc,2*p%sd,MPI_INTEGER,p%comm,status)
++    if(status/=MPI_SUCCESS) return
++    ! The source needs the original bucket as well as the source's offset
++    ! in that bucket. Send the bucket and offset together.
++    allocate(route%sc(p%ranks),route%rc(p%ranks),route%sd(p%ranks),route%rd(p%ranks))
++    route%rc=0
++    do i=1,p%entries
++      rank=routes(1,i)
++      route%rc(rank)=route%rc(rank)+1
++    enddo
++    call MPI_Alltoall(route%rc,1,MPI_INTEGER,route%sc,1,MPI_INTEGER,p%comm,status)
++    if(status/=MPI_SUCCESS) return
++    route%sd(1)=0;route%rd(1)=0
++    do q=2,p%ranks
++      route%sd(q)=route%sd(q-1)+route%sc(q-1)
++      route%rd(q)=route%rd(q-1)+route%rc(q-1)
++    enddo
++    allocate(cursor(p%ranks),requested(2*p%entries),route%dst(p%entries))
++    cursor=route%rd
++    do q=1,p%ranks
++      do i=p%sd(q)+1,p%sd(q)+p%sc(q)
++        rank=routes(1,i);slot=cursor(rank)+1;cursor(rank)=slot
++        requested(2*slot-1:2*slot)=[q,routes(2,i)]
++        route%dst(slot)=p%permutation(i)
++      enddo
++    enddo
++    allocate(route%src(sum(route%sc)),route%send(sum(route%sc)),route%recv(p%entries))
++    deallocate(leader_info)
++    allocate(leader_info(2,size(route%src)))
++    call MPI_Alltoallv(requested,2*route%rc,2*route%rd,MPI_INTEGER, &
++      leader_info,2*route%sc,2*route%sd,MPI_INTEGER,p%comm,status)
++    if(status/=MPI_SUCCESS) return
++    do j=1,size(route%src)
++      q=leader_info(1,j);slot=leader_info(2,j)
++      if(slot<1.or.slot>p%sc(q)) error stop 'invalid direct shared entity source'
++      route%src(j)=p%permutation(p%sd(q)+slot)
++    enddo
++  end subroutine
++
+   recursive subroutine sort_keys(keys,order,lo,hi)
+     integer(int64),intent(in)::keys(:,:)
+     integer,intent(inout)::order(:)
+@@ -528,9 +716,34 @@
+     real(real64),optional,intent(out)::max_jump
+     integer::i,j,q(4),st
+     real(real64)::jump
++    type(direct_shared_route),pointer::route
+     status=1
+     if(p%comm==MPI_COMM_NULL) return
+     if(p%components/=1) return
++    if(.not.present(max_jump))then
++      route=>direct_routes
++      do while(associated(route))
++        if(route%comm==p%comm)exit
++        route=>route%next
++      enddo
++    else
++      nullify(route)
++    endif
++    if(associated(route))then
++      do i=1,size(route%src)
++        j=route%src(i);q=p%index(:,j)
++        route%send(i)=p%orientation(j)*values(q(1),q(2),q(3),q(4))
++      enddo
++      call sparse_values(p%comm,route%sc,route%rc,route%sd,route%rd, &
++        route%send,route%recv,.false.,st)
++      if(st/=0) return
++      do i=1,p%entries
++        j=route%dst(i);q=p%index(:,j)
++        values(q(1),q(2),q(3),q(4))=p%orientation(j)*route%recv(i)
++      enddo
++      status=0
++      return
++    endif
+     do i=1,p%entries
+       j=p%permutation(i);q=p%index(:,j)
+       p%send(i)=p%orientation(j)*values(q(1),q(2),q(3),q(4))
+@@ -686,6 +899,22 @@
+   subroutine shared_close(p)
+     class(cube_shared_plan),intent(inout)::p
+     integer::st
++    type(direct_shared_route),pointer::route,previous
++    route=>direct_routes
++    nullify(previous)
++    do while(associated(route))
++      if(route%comm==p%comm)then
++        if(associated(previous))then
++          previous%next=>route%next
++        else
++          direct_routes=>route%next
++        endif
++        deallocate(route)
++        exit
++      endif
++      previous=>route
++      route=>route%next
++    enddo
+     if(p%comm/=MPI_COMM_NULL) call MPI_Comm_free(p%comm,st)
+   end subroutine
+ end module
+--- a/event128/native/lfm_cube_evolution/lfm_cube_native_geometry.f90
++++ b/event128/native/lfm_cube_evolution/lfm_cube_native_geometry.f90
+@@ -6,10 +6,16 @@
+  implicit none
+  private
+  public::native_load,native_recover,native_cfl,native_ct
++ logical,save::bzz_cache=.false.,direct_ct=.false.,direct_cfl=.false.
++ integer,save::bzz_calls=0
++ real(real64),allocatable,save::bzz_delta(:,:,:,:,:),bzz_scale(:,:,:)
++ real(real64),allocatable,save::bzz_area(:,:,:,:),bzz_roundtrip(:,:,:,:)
++
+ contains
+  subroutine native_load(p)
+   type(cube_patch),intent(in)::p
+-  integer::n(3)
++  integer::n(3),status
++  character(1)::setting
+   n=p%layout%local
+   if(any(n>[64,32,32])) error stop 'native local capacity exceeded'
+   nl_i=n(1);nl_j=n(2);nl_k=n(3)
+@@ -20,8 +26,102 @@
+   call lfm_legacy_scratch_ready()
+   call metric()
+   cell_length(1:n(1),1:n(2),1:n(3))=p%cfl_length
+- end subroutine
++  call get_environment_variable('CUBE_DIRECT_NATIVE_CT',setting,status=status)
++  direct_ct=status==0.and.setting=='1'
++  call get_environment_variable('CUBE_DIRECT_NATIVE_CFL',setting,status=status)
++  direct_cfl=status==0.and.setting=='1'
++  call get_environment_variable('CUBE_CACHE_BZZ_GEOMETRY',setting,status=status)
++  bzz_cache=status==0.and.setting=='1'
++  bzz_calls=0
++  if(allocated(bzz_delta))deallocate(bzz_delta,bzz_scale,bzz_area,bzz_roundtrip)
++  if(bzz_cache)call cache_bzz_geometry(n)
++
++ end subroutine
++ subroutine cache_bzz_geometry(n)
++  integer,intent(in)::n(3)
++  real(real64)::averages(n(1)+1,n(2)+1,n(3)+1)
++  integer::a,d,i,j,k,upper(3),idx(3),next(3),t(3),u(3),v(3)
++  allocate(bzz_delta(n(1),n(2),n(3),3,3),bzz_scale(n(1),n(2),n(3)))
++  allocate(bzz_area(0:n(1),0:n(2),0:n(3),3),bzz_roundtrip(0:n(1),0:n(2),0:n(3),3))
++  bzz_area(0:n(1),1:n(2),1:n(3),1)=face_i(1:n(1)+1,1:n(2),1:n(3))
++  bzz_area(1:n(1),0:n(2),1:n(3),2)=face_j(1:n(1),1:n(2)+1,1:n(3))
++  bzz_area(1:n(1),1:n(2),0:n(3),3)=face_k(1:n(1),1:n(2),1:n(3)+1)
++  bzz_scale=0.125_real64/volume(1:n(1),1:n(2),1:n(3))
++  do d=1,3
++   upper=n;upper(d)=upper(d)+1
++   do a=1,3
++    do k=1,upper(3);do j=1,upper(2);do i=1,upper(1)
++     idx=[i,j,k];t=idx;u=idx;v=idx
++     if(d==1)then
++      t(2)=t(2)+1;u(3)=u(3)+1;v(2:3)=v(2:3)+1
++     else if(d==2)then
++      t(1)=t(1)+1;u(3)=u(3)+1;v(1)=v(1)+1;v(3)=v(3)+1
++     else
++      t(1)=t(1)+1;u(2)=u(2)+1;v(1:2)=v(1:2)+1
++     endif
++     select case(a)
++      case(1)
++       averages(i,j,k)=x(i,j,k)+x(t(1),t(2),t(3))+x(u(1),u(2),u(3))+x(v(1),v(2),v(3))
++      case(2)
++       averages(i,j,k)=y(i,j,k)+y(t(1),t(2),t(3))+y(u(1),u(2),u(3))+y(v(1),v(2),v(3))
++      case(3)
++       averages(i,j,k)=z(i,j,k)+z(t(1),t(2),t(3))+z(u(1),u(2),u(3))+z(v(1),v(2),v(3))
++     end select
++    enddo;enddo;enddo
++    do k=1,n(3);do j=1,n(2);do i=1,n(1)
++     next=[i,j,k];next(d)=next(d)+1
++     bzz_delta(i,j,k,a,d)=averages(next(1),next(2),next(3))-averages(i,j,k)
++    enddo;enddo;enddo
++   enddo
++  enddo
++ end subroutine
++
+  subroutine native_recover(p,flux,correction,b)
++  use iso_fortran_env,only:int64
++  type(cube_patch),intent(in)::p
++  real(real64),intent(in)::flux(0:,0:,0:,:),correction(:,:,:,:,:)
++  real(real64),intent(out)::b(:,:,:,:)
++  real(real64),allocatable::expected(:,:,:,:)
++  integer::n(3),i,j,k,a
++  real(real64)::u(3),fi,fj,fk,component
++  if(.not.bzz_cache.or..not.mhd_pe)then
++   call native_recover_archived(p,flux,correction,b)
++   return
++  endif
++  n=p%layout%local
++  ! Retain the original normalization rounded to FP64 followed by rescaling.
++  do k=1,n(3);do j=1,n(2);do i=0,n(1)
++   bzz_roundtrip(i,j,k,1)=(flux(i,j,k,1)/bzz_area(i,j,k,1))*bzz_area(i,j,k,1)
++  enddo;enddo;enddo
++  do k=1,n(3);do j=0,n(2);do i=1,n(1)
++   bzz_roundtrip(i,j,k,2)=(flux(i,j,k,2)/bzz_area(i,j,k,2))*bzz_area(i,j,k,2)
++  enddo;enddo;enddo
++  do k=0,n(3);do j=1,n(2);do i=1,n(1)
++   bzz_roundtrip(i,j,k,3)=(flux(i,j,k,3)/bzz_area(i,j,k,3))*bzz_area(i,j,k,3)
++  enddo;enddo;enddo
++  do k=1,n(3);do j=1,n(2);do i=1,n(1)
++   fi=bzz_roundtrip(i-1,j,k,1)+bzz_roundtrip(i,j,k,1)
++   fj=bzz_roundtrip(i,j-1,k,2)+bzz_roundtrip(i,j,k,2)
++   fk=bzz_roundtrip(i,j,k-1,3)+bzz_roundtrip(i,j,k,3)
++   do a=1,3
++    component=fi*bzz_delta(i,j,k,a,1)
++    component=component+fj*bzz_delta(i,j,k,a,2)
++    component=component+fk*bzz_delta(i,j,k,a,3)
++    u(a)=component*bzz_scale(i,j,k)
++   enddo
++   b(i,j,k,:)=matmul(correction(:,:,i,j,k),u)
++  enddo;enddo;enddo
++  bzz_calls=bzz_calls+1
++  if(bzz_calls<=8.or.iand(bzz_calls,bzz_calls-1)==0)then
++   allocate(expected(n(1),n(2),n(3),3))
++   call native_recover_archived(p,flux,correction,expected)
++   if(any(transfer(b,[0_int64],size(b))/=transfer(expected,[0_int64],size(expected)))) &
++     error stop 'cached BZZ geometry differs from archived field recovery'
++   if(p%layout%rank==0.and.bzz_calls==8)write(*,*)'CUBE_CACHE_BZZ_GEOMETRY word checks passed'
++  endif
++ end subroutine
++
++ subroutine native_recover_archived(p,flux,correction,b)
+   type(cube_patch),intent(in)::p
+   real(real64),intent(in)::flux(0:,0:,0:,:),correction(:,:,:,:,:)
+   real(real64),intent(out)::b(:,:,:,:)
+@@ -41,7 +141,50 @@
+    enddo
+   enddo
+  end subroutine
++ pure subroutine courant_point(rho,cs,vx,vy,vz,bx,by,bz,bg,pi_inv,ca_inv,bsq,dum,v,vsig)
++  real(real64),intent(in)::rho,cs,vx,vy,vz,bx,by,bz,bg,pi_inv,ca_inv
++  real(real64),intent(out)::bsq,dum,v,vsig
++  bsq=(bx**2+by**2+bz**2+bg)*pi_inv
++  dum=1._real64/(rho+bsq*ca_inv**2)
++  v=sqrt(vx**2+vy**2+vz**2)
++  vsig=sqrt(cs**2+bsq*dum)+v
++ end subroutine
++
+  function native_cfl(q,n,ca,background_sq) result(dt)
++  integer,intent(in)::n(3)
++  real(real64),intent(in)::q(:,:,:,:),ca,background_sq(0:,0:,0:)
++  real(real64)::dt
++  real(real64)::trial(n(1),n(2),n(3)),local_pi,local_ca,bg,bsq,dum,v,vsig,diag(18)
++  integer::i,j,k,ii,jj,kk
++  common /lfm_cfl_diagnostic/ diag
++  if(.not.direct_cfl.or..not.mhd_pe)then
++   dt=native_cfl_archived(q,n,ca,background_sq)
++   return
++  endif
++  local_pi=1/(4*acos(-1._real64));local_ca=1/ca
++  pi4inv=local_pi;cainv=local_ca
++  do k=1,n(3);do j=1,n(2);do i=1,n(1)
++   bg=0.5_real64*(background_sq(i,j,k-1)+background_sq(i,j,k))
++   call courant_point(q(i,j,k,1),q(i,j,k,5),q(i,j,k,2),q(i,j,k,3),q(i,j,k,4), &
++       q(i,j,k,6),q(i,j,k,7),q(i,j,k,8),bg,local_pi,local_ca,bsq,dum,v,vsig)
++   trial(i,j,k)=cell_length(i,j,k)/vsig
++  enddo;enddo;enddo
++  dt=1.e30_real64;ii=1;jj=1;kk=1
++  do k=1,n(3);do j=1,n(2);do i=1,n(1)
++   dt=min(dt,trial(i,j,k))
++   if(trial(i,j,k)==dt)then
++    ii=i;jj=j;kk=k
++   endif
++  enddo;enddo;enddo
++  bg=0.5_real64*(background_sq(ii,jj,kk-1)+background_sq(ii,jj,kk))
++  call courant_point(q(ii,jj,kk,1),q(ii,jj,kk,5),q(ii,jj,kk,2),q(ii,jj,kk,3),q(ii,jj,kk,4), &
++      q(ii,jj,kk,6),q(ii,jj,kk,7),q(ii,jj,kk,8),bg,local_pi,local_ca,bsq,dum,v,vsig)
++  diag=[dt,real(ii+i_global_off,real64),real(jj+j_global_off,real64),real(kk+k_global_off,real64), &
++       cell_length(ii,jj,kk),vsig,q(ii,jj,kk,1),q(ii,jj,kk,5),q(ii,jj,kk,2:4),q(ii,jj,kk,6:8), &
++       bsq,background_sq(ii,jj,kk-1),v,dum]
++ end function
++
++ function native_cfl_archived(q,n,ca,background_sq) result(dt)
+   integer,intent(in)::n(3)
+   real(real64),intent(in)::q(:,:,:,:),ca
+   real(real64),intent(in)::background_sq(0:,0:,0:)
+@@ -56,6 +199,19 @@
+   call fcourant(dt)
+  end function
+  subroutine native_ct(flux,emf,n,dt)
++  integer,intent(in)::n(3)
++  real(real64),intent(inout)::flux(0:,0:,0:,:)
++  real(real64),intent(in)::emf(0:,0:,0:,:),dt
++  if(.not.direct_ct)then
++   call native_ct_archived(flux,emf,n,dt)
++   return
++  endif
++  nl_ip1=nl_i+1;nl_jp1=nl_j+1;nl_kp1=nl_k+1
++  ! The native EMF convention is v cross B. The mesh curl uses E.
++  call cube_curl_update(flux,emf,n,-dt)
++ end subroutine
++
++ subroutine native_ct_archived(flux,emf,n,dt)
+   integer,intent(in)::n(3)
+   real(real64),intent(inout)::flux(0:,0:,0:,:)
+   real(real64),intent(in)::emf(0:,0:,0:,:),dt
+--- a/event128/native/units.json
++++ b/event128/native/units.json
+@@ -306,6 +306,54 @@
+       "-fno-fast-math",
+       "-DGAMERA_MI_SPARSE_DIRECT",
+       "-fopenmp"
++    ],
++    [
++      "-O3",
++      "-std=c11",
++      "-Wall",
++      "-Wextra",
++      "-Werror",
++      "-mavx2",
++      "-mtune=znver2",
++      "-ffp-contract=off",
++      "-fno-fast-math"
++    ],
++    [
++      "-O3",
++      "-std=c11",
++      "-mavx2",
++      "-mtune=znver2",
++      "-ffp-contract=off",
++      "-fno-fast-math"
++    ],
++    [
++      "-O3",
++      "-ffree-line-length-none",
++      "-fcheck=all,no-bounds",
++      "-fbacktrace",
++      "-mavx2",
++      "-mtune=znver2",
++      "-ffp-contract=off",
++      "-fno-fast-math"
++    ],
++    [
++      "-O3",
++      "-std=c11",
++      "-mtune=znver2",
++      "-mavx2",
++      "-ffp-contract=off",
++      "-fno-fast-math",
++      "-Wall",
++      "-Wextra",
++      "-Werror"
++    ],
++    [
++      "-O3",
++      "-std=c11",
++      "-mavx2",
++      "-mtune=znver2",
++      "-ffp-contract=off",
++      "-fno-fast-math"
+     ]
+   ],
+   "units": [
+@@ -1431,6 +1479,41 @@
+       "headers": {
+         "yy_rotation_profile.inc": "event128/reference-source/yy_rotation_profile.inc"
+       }
++    },
++    {
++      "group": "event",
++      "object": "face_prepare.o",
++      "source": "event128/compiled/face_prepare.c",
++      "profile": 34,
++      "headers": {}
++    },
++    {
++      "group": "event",
++      "object": "reference_taylor.o",
++      "source": "event128/compiled/reference_taylor.c",
++      "profile": 35,
++      "headers": {}
++    },
++    {
++      "group": "event",
++      "object": "staggered_routes.o",
++      "source": "event128/compiled/staggered_routes.f90",
++      "profile": 36,
++      "headers": {}
++    },
++    {
++      "group": "event",
++      "object": "reference_scatter.o",
++      "source": "event128/compiled/reference_scatter.c",
++      "profile": 37,
++      "headers": {}
++    },
++    {
++      "group": "event",
++      "object": "ordered_halo_channels.o",
++      "source": "event128/compiled/ordered_halo_channels.c",
++      "profile": 38,
++      "headers": {}
+     }
+   ]
+ }
+--- a/source/plane_packing/plane_packing.c
++++ b/source/plane_packing/plane_packing.c
+@@ -1,9 +1,9 @@
+ /* Storage permutation and original subtraction/projection expressions.
+  * Source fields are SoA; output plane's first axis is contiguous. All
+  * original finite/positive guards execute before these private routines.
+- * Only the qualified local16x12x12/g4 layout enters this fast path. */
++ * The supported four-guard layouts are 16x12x12 and 16x24x24. */
+ #include <stddef.h>
+-static int metadata(const int n[3],int g,int d,int kk,int fixed_axis){return n&&n[0]==16&&n[1]==12&&n[2]==12&&g==4&&d>=1&&d<=3&&fixed_axis>=0&&fixed_axis<3&&kk>=1&&kk<=n[fixed_axis];}
++static int metadata(const int n[3],int g,int d,int kk,int fixed_axis){return n&&n[0]==16&&(n[1]==12||n[1]==24)&&n[2]==n[1]&&g==4&&d>=1&&d<=3&&fixed_axis>=0&&fixed_axis<3&&kk>=1&&kk<=n[fixed_axis];}
+ int cube_yy_pack_hydro_plane(const int n[3],int g,int direction,int kk,
+  const double *restrict q,const double *restrict p,const double *restrict shift,
+  double *restrict qb,double *restrict qp){

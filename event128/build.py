@@ -68,8 +68,10 @@ def run_build(out, jobs, environment, objects_only=False):
         dependencies = [] if c else sorted({providers[m.lower()] for m in USE.findall(source.read_text())
                                             if m.lower() in providers and providers[m.lower()] != objects[key]})
         command = [mpicc if c else mpifc, *flags, '-I'+str(source.parent),
-                   '-I'+str(HERE / 'event-headers'), '-I'+str(hdf5 / 'include'),
-                   '-I'+str(mkl / 'include')]
+                   '-I'+str(HERE / 'event-headers'), '-I'+str(mkl / 'include')]
+        # An HPC HDF5 installation may share its prefix with another MPI.
+        if key == 'solar_wind_hdf5.o':
+            command.append('-I'+str(hdf5 / 'include'))
         if not c:
             command += ['-Jmodules', '-Imodules']
         command += ['-c', str(source.relative_to(out)), '-o', objects[key]]
@@ -90,7 +92,7 @@ def run_build(out, jobs, environment, objects_only=False):
         raise ValueError('Set MKLROOT and HDF5_ROOT to the respective development installations')
     command = [mpifc,'-pthread','-O3',*explicit,'-Wl,--start-group',*libs,'-Wl,--end-group',
                *['-Wl,--wrap='+symbol for symbol in WRAPS],
-               '-L'+str(hdf_lib),'-Wl,-rpath,'+str(hdf_lib),'-lhdf5',
+               '-Wl,-rpath,'+str(hdf_lib),str(hdf_lib/'libhdf5.so'),
                '-L'+str(mkl_lib),'-Wl,-rpath,'+str(mkl_lib),'-lmkl_rt','-ldl',
                '-fopenmp','-lm','-Wl,-Map,model.map','-o','cube_event128']
     rules += ['cube_event128: '+' '.join(explicit+libs), '\t'+shlex.join(command)]

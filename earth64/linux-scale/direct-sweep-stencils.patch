@@ -1,0 +1,138 @@
+--- a/native_high.F
++++ b/native_high.F
+@@ -6,9 +6,28 @@
+       DIMENSION F(llow:lIhigh,lJ),FHF(lIP1,lJ)
+       COMMON /SCRCH1/
+      $     FDUM(lIqq,lJ)
++      REAL STENCIL_SUM
+ #ifdef DEBUG_MODE_ON
+       write(*,*) "DEBUG:  in highs.F::HIGH(...)"
+ #endif
++C     Read the eight-point stencil directly in the original sum order.
++      IF (ORD2.EQ.4.AND.ORDER.EQ.8) THEN
++        DO J=1,MJ
++          DO I=1,MIP1
++            STENCIL_SUM=0.
++            STENCIL_SUM=STENCIL_SUM+FCOEF(1)*
++     $        (F(I-4,J)+F(I+3,J))
++            STENCIL_SUM=STENCIL_SUM+FCOEF(2)*
++     $        (F(I-3,J)+F(I+2,J))
++            STENCIL_SUM=STENCIL_SUM+FCOEF(3)*
++     $        (F(I-2,J)+F(I+1,J))
++            STENCIL_SUM=STENCIL_SUM+FCOEF(4)*
++     $        (F(I-1,J)+F(I,J))
++            FHF(I,J)=STENCIL_SUM
++          ENDDO
++        ENDDO
++        RETURN
++      ENDIF
+ C
+         DO 200 J=1,MJ
+         DO 200 I=-ord2+1,MI+ord2
+--- a/native_high2.F
++++ b/native_high2.F
+@@ -10,9 +10,42 @@
+      $       FYDUM(Llow:liqq,llow:ljqq)
+         EQUIVALENCE (FXDUM,FYDUM)
+ C
++      REAL STENCIL_SUM
+ #ifdef DEBUG_MODE_ON
+       write(*,*) "DEBUG:  in highs.F::HIGH2(...)"
+ #endif
++C     Read the eight-point stencil directly in the original sum order.
++      IF (ORD2.EQ.4.AND.ORDER.EQ.8) THEN
++        DO J=-NO2+1,MJ+NO2
++          DO I=1,MIP1
++            STENCIL_SUM=0.
++            STENCIL_SUM=STENCIL_SUM+FCOEF(1)*
++     $        (F(I-4,J)+F(I+3,J))
++            STENCIL_SUM=STENCIL_SUM+FCOEF(2)*
++     $        (F(I-3,J)+F(I+2,J))
++            STENCIL_SUM=STENCIL_SUM+FCOEF(3)*
++     $        (F(I-2,J)+F(I+1,J))
++            STENCIL_SUM=STENCIL_SUM+FCOEF(4)*
++     $        (F(I-1,J)+F(I,J))
++            FHF(I,J)=STENCIL_SUM
++          ENDDO
++        ENDDO
++        DO J=1,MJP1
++          DO I=1,MIP1
++            STENCIL_SUM=0.
++            STENCIL_SUM=STENCIL_SUM+FCOEF(1)*
++     $        (FHF(I,J-4)+FHF(I,J+3))
++            STENCIL_SUM=STENCIL_SUM+FCOEF(2)*
++     $        (FHF(I,J-3)+FHF(I,J+2))
++            STENCIL_SUM=STENCIL_SUM+FCOEF(3)*
++     $        (FHF(I,J-2)+FHF(I,J+1))
++            STENCIL_SUM=STENCIL_SUM+FCOEF(4)*
++     $        (FHF(I,J-1)+FHF(I,J))
++            FqCORN(I,J)=STENCIL_SUM
++          ENDDO
++        ENDDO
++        RETURN
++      ENDIF
+         DO 200 J=-no2+1,MJ+no2
+         DO 200 I=-no2+1,MI+no2
+   200   FXDUM(I+ord2,J) = F(I,J)
+--- a/native_xbhi.F
++++ b/native_xbhi.F
+@@ -6,9 +6,28 @@
+       DIMENSION F(llow:lihigh,Llow:ljhigh),FHF(LIP1,LJP1)
+       DIMENSION FDUM(LIqq,LJP1)
+ C
++      REAL STENCIL_SUM
+ #ifdef DEBUG_MODE_ON
+       write(*,*) "DEBUG:  in highs.F::XBHI(...)"
+ #endif
++C     Read the eight-point stencil directly in the original sum order.
++      IF (ORD2.EQ.4.AND.ORDER.EQ.8) THEN
++        DO J=1,MJP1
++          DO I=1,MIP1
++            STENCIL_SUM=0.
++            STENCIL_SUM=STENCIL_SUM+FCOEF(1)*
++     $        (F(I-4,J)+F(I+3,J))
++            STENCIL_SUM=STENCIL_SUM+FCOEF(2)*
++     $        (F(I-3,J)+F(I+2,J))
++            STENCIL_SUM=STENCIL_SUM+FCOEF(3)*
++     $        (F(I-2,J)+F(I+1,J))
++            STENCIL_SUM=STENCIL_SUM+FCOEF(4)*
++     $        (F(I-1,J)+F(I,J))
++            FHF(I,J)=STENCIL_SUM
++          ENDDO
++        ENDDO
++        RETURN
++      ENDIF
+       DO 200 J=1,MJP1
+       DO 200 I=-no2+1,MI+no2
+       FDUM(I+ord2,J) = F(I,J)
+--- a/native_ybhi.F
++++ b/native_ybhi.F
+@@ -7,9 +7,28 @@
+         DIMENSION F(Llow:lihigh,llow:LJhigh),FHF(LIP1,LJP1)
+         DIMENSION FDUM(LIP1,LJqq)
+ C
++      REAL STENCIL_SUM
+ #ifdef DEBUG_MODE_ON
+       write(*,*) "DEBUG:  in highs.F::YBHI(...)"
+ #endif
++C     Read the eight-point stencil directly in the original sum order.
++      IF (ORD2.EQ.4.AND.ORDER.EQ.8) THEN
++        DO J=1,MJP1
++          DO I=1,MIP1
++            STENCIL_SUM=0.
++            STENCIL_SUM=STENCIL_SUM+FCOEF(1)*
++     $        (F(I,J-4)+F(I,J+3))
++            STENCIL_SUM=STENCIL_SUM+FCOEF(2)*
++     $        (F(I,J-3)+F(I,J+2))
++            STENCIL_SUM=STENCIL_SUM+FCOEF(3)*
++     $        (F(I,J-2)+F(I,J+1))
++            STENCIL_SUM=STENCIL_SUM+FCOEF(4)*
++     $        (F(I,J-1)+F(I,J))
++            FHF(I,J)=STENCIL_SUM
++          ENDDO
++        ENDDO
++        RETURN
++      ENDIF
+         DO 200 J=-no2+1,mj+no2
+         DO 200 I=1,MIP1
+   200   FDUM(I,J+ORD2) = F(I,J)
