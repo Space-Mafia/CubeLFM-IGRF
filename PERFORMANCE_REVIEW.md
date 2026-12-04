@@ -674,6 +674,272 @@ The 5× end-to-end target on that allocation is 287.59 s.
 [HYDRO base overlap comparison](/public/home/binzheng/runs/cubelfm-earth128-96-base-overlap-SofktI/pair/comparison.json)
 [Transport replay](/public/home/binzheng/runs/cubelfm-earth128-96-local-transport-Yo786r/comparison.json)
 
+### Earth128 warm-window target
+
+#### Round results
+
+Job 29742609 measured **1.946×** from 10 to 120 model seconds on
+the same 96 physical core IDs of `node446`. The `cb1289fb` baseline
+took **291.02 s** and the combined candidate took **149.56 s**.
+Both used identical input hashes and reached 120 model seconds in
+1,257 steps. The 5× threshold on this allocation is 58.20 s,
+leaving 91.36 s to save. The previous fully verified pair measured
+1.856×. The combined job also measured 5.172× end to end.
+
+All discrete step and ionosphere records matched in job 29742609.
+Peak-relative differences were 4.52 × 10⁻⁸ in saved primitives,
+1.60 × 10⁻¹¹ in CT flux, and 2.91 × 10⁻¹⁰ in checkpoint values.
+The maximum global potential difference was 7.38 × 10⁻⁸ V.
+[Combined warm comparison](/public/home/binzheng/runs/cubelfm-earth128-96-warm-combined-aytLO3/pair/comparison.json)
+
+| Same-pool screen against the tuned solver | Control | Candidate | Warm change |
+|---|---:|---:|---:|
+| Quartic rotating reference | 158.56 s | 154.36 s | −4.21 s |
+| Direct halo installation | 158.01 s | 155.09 s | −2.92 s |
+| Solar-wind monitor cache | 158.32 s | 155.54 s | −2.78 s |
+| One-hop HYDRO | 157.58 s | 155.57 s | −2.01 s |
+| Magnetic-reference overlap | 158.09 s | 156.97 s | −1.12 s |
+| BFIELD edge packer | 158.22 s | 157.73 s | −0.49 s |
+| Combined staggered exchange | 158.02 s | 157.55 s | −0.47 s |
+| CFL overlap | 157.59 s | 157.74 s | +0.14 s |
+| NUMA remapping | 157.47 s | 158.85 s | +1.38 s |
+
+These are individual measurements with different allocations across
+rows. The 96-rank direct-HYDRO replay matched 190,080,000 flux words
+and 12,976,128 base-state words. The CFL timeline control attributed
+27.33 s of latest-rank progress to rotating reference, 25.65 s to
+HYDRO sweeps, and 21.42 s to BFIELD sweeps. CFL overlap had no
+measured warm benefit in its paired screen.
+[HYDRO replay](/public/home/binzheng/runs/cubelfm-earth128-96-direct-hydro-bha1cr/fixture.log)
+[Rank timeline](/public/home/binzheng/runs/cubelfm-earth128-96-cfl-timeline-in0q76/pair/warm-timeline.json)
+
+The six-node pair 29742705 completed both solver launches on the
+same 96 physical cores, matched preflight affinities rank for rank,
+and advanced both roles through all 1,257 steps. Its post-run
+script stopped at a missing native shape-dispatch log marker.
+Running the saved-output and affinity comparisons separately
+passed and measured 373.87 to 203.39 s (**1.838×**) over 10–120
+model seconds. The one-node run remains the fully qualified result.
+[Six-node saved-output comparison](/public/home/binzheng/runs/cubelfm-earth128-96-warm-six-nodes-FqqpN8/pair/comparison.json)
+
+The separate angular-edge, fused-update and wider-output combination
+in job 29741783 produced a checkpoint that failed Fletcher32
+validation and remains excluded from the qualified results.
+Restart job 29741805 for the previous fast-output configuration
+matched 504 datasets, 209 post-restart steps, and two ionosphere
+updates with the uninterrupted run.
+[Rejected combination](/public/home/binzheng/runs/cubelfm-earth128-96-combined-xS56fT/pair/comparison.json)
+[Restart continuation](/public/home/binzheng/runs/cubelfm-earth128-96-fast-output-restart-mXhCol/result.json)
+
+#### Experiment notes
+
+The 5× target uses elapsed wall time from 10 to 120 model seconds.
+Job 29741075 measured 291.84 s for `cb1289fb` and 157.27 s for the
+tuned solver on the same 96 physical cores. That sets the target on
+this allocation at 58.37 s, 98.90 s below the tuned result. All pairs
+for this target use six 128 × 48 × 48 panels and matching inputs and
+physical core IDs.
+
+The tuned rank-local counters in the window had median and maximum
+times of 29.23 and 42.03 s for the BFIELD sweep, 20.20 and 29.08 s
+for rotating reference, and 15.95 and 25.83 s for face guards.
+The primitive interpolation counter, including donor screening and
+scatter, had a 13.16 s median and 16.81 s maximum over the complete
+advance. The face-guard counts include MPI waiting. These counters
+overlap and identify different ranks as slowest.
+
+Build 29742341 adds separate counters for preparation, native BFIELD
+kernel, and edge stores in each direction, plus shared-edge
+synchronization. Pair 29742346 uses that instrumentation to compare
+the existing Fortran edge reference gather with a contiguous plane
+packer. The candidate preserves the two additions in order and
+compares the actual packed edge words on every rank. The two repeats
+use the same binary, inputs, and cores, with a full 10–120 window
+and exact step, ionosphere, frame, and checkpoint comparisons.
+[BFIELD screen](/public/home/binzheng/runs/cubelfm-earth128-96-warm-bfield-rju03Y/pair.sbatch)
+
+Build 29742352 adds direct installation of the ordered AVX2 halo
+results into the primitive field, using offsets validated during
+halo plan setup. It retains the donor checks and compares sampled
+full field words with the scalar calculation. Pair 29742353
+isolates the change against the tuned implementation in the same
+binary and verifies exact results on the full warm window.
+[Halo scatter screen](/public/home/binzheng/runs/cubelfm-earth128-96-warm-halo-fhQzDu/pair.sbatch)
+
+Kernel check 29742354 passed 178,800 edge-packing word comparisons
+across all three Earth128 sweep directions. The halo kernel matched
+163,840 scattered words, preserved 163,840 untouched words, and
+matched 10,169 positive-channel fallbacks. These are component
+checks. The full simulation results are in the round summary.
+[Kernel check results](/public/home/binzheng/runs/cubelfm-earth128-warm-kernel-check-tatyDH/result.json)
+
+Replay 29742360 alternated the original edge gather and the C packer
+on one physical core with a 32 × 24 × 24 local tile. Summing the
+three per-direction medians over 6,000 sweeps per direction gave
+1.036 s for the gather and 0.586 s for the packer. The standalone
+saving scales to about 0.09 s over the warm window at the replay's
+per-step cost. The coupled job also measures the larger BFIELD
+preparation, kernel, and communication costs.
+[Edge packing replay](/public/home/binzheng/runs/cubelfm-earth128-bfield-edge-cost-SDEYSu/timing.txt)
+
+The tuned run's staggered guard MPI counter through step 1257 had a
+13.33 s median on tiles starting at radial index 64. The corresponding
+median was 1.52 s on the outer tiles at index 96, which spent 11.99 s
+in outer face work. The MPI counter includes waiting for that work.
+Job 29742390 combines the current and predictor staggered faces into
+one existing persistent two-field route. It checks both complete
+guard fields against two one-field exchanges on sampled steps. Job
+29742401 independently caches the solar-wind monitor velocity and
+front speed at each epoch. It retains the spatial delay and delayed
+sample for each boundary point.
+Replay 29742406 sampled 15,000 outer-face vertices over 65 epochs
+from the Earth128 warm window with the archived solar-wind input.
+All 7,800,000 output words matched. On one physical core, median
+sampler time fell from 0.215 to 0.127 s over alternating passes.
+Replay 29742409 also reused the previous delayed sample's time
+bracket when it still enclosed the new sample, with binary search
+on a miss. It matched the same 7,800,000 words and reduced median
+time from 0.133 to 0.116 s against the monitor-epoch cache alone.
+[Staggered exchange screen](/public/home/binzheng/runs/cubelfm-earth128-96-staggered-pair-BRNhoU/pair.sbatch)
+[Solar-wind screen](/public/home/binzheng/runs/cubelfm-earth128-96-wind-epoch-NhGjPD/pair.sbatch)
+[Solar-wind sampler replay](/public/home/binzheng/runs/cubelfm-earth128-wind-epoch-replay-tv1qLZ/timing.txt)
+[Delayed-bracket replay](/public/home/binzheng/runs/cubelfm-earth128-wind-bracket-replay-Mikf1a/timing.txt)
+
+Job 29742375 starts the common magnetic-reference reduction after
+the rotating reference is available, advances it during the HYDRO
+sweeps, and waits before BFIELD. It checks the reduction words
+against the original blocking collective on sampled steps, records
+the cost of posting, polling and waiting, and compares the full run
+against the blocking implementation on the same physical cores.
+[Magnetic reduction screen](/public/home/binzheng/runs/cubelfm-earth128-96-magnetic-overlap-rfVHlf/pair.sbatch)
+
+Replay 29742426 ports the earlier Earth64 native BFIELD geometry cache
+to the exact Earth128 sweep shapes 32 × 24, 24 × 32 and 24 × 24.
+Every output byte matched across 48 distinct planes per shape. In the
+combined HYDRO/BFIELD fixture, the sum of the per-shape medians rose
+from 8.85 to 9.61 s on one core. The first isolated replay ended in
+XBHI before producing timing. Replay 29742437 initialized the native
+stencil through HYDRO before starting the BFIELD timer and alternated
+both kernels on one bound core. Median BFIELD times for 32 × 24,
+24 × 32 and 24 × 24 changed from 1.293, 1.269 and 1.004 s to
+1.317, 1.163 and 1.008 s. The combined fixture and the inconsistent
+per-shape gains leave coupled pair 29742428 on hold.
+[Geometry-cache replay](/public/home/binzheng/runs/cubelfm-earth128-bfield-fixed-geometry-HnpsRH/slurm-29742426.out)
+[Isolated BFIELD timings](/public/home/binzheng/runs/cubelfm-earth128-bfield-geometry-isolated-hArJZh/timing.txt)
+
+The 96-core placement model uses the measured primitive-halo
+donor graph, keeps each four-rank angular block together, and
+balances the recorded rotating-reference and outer-face work
+across eight NUMA domains. Its chosen rank mapping reduces
+projected inter-socket payload from 46.27 to 14.03 MB per exchange
+and inter-NUMA payload from 79.04 to 72.41 MB. The maximum summed
+rank-work estimate per domain falls from 297.88 to 295.32 s.
+Replay 29742452 alternates rank mappings with the same effective
+96-core pool and checks the full Earth128 donor route. The
+dependent pair 29742456 compares the two mappings on the same
+binary, inputs, and physical cores over the complete warm window.
+[Placement model](/public/home/binzheng/runs/cubelfm-earth128-96-numa-plan-cySjF5/plan.json)
+[Placement pair](/public/home/binzheng/runs/cubelfm-earth128-96-numa-pair-UYO3zc/pair.sbatch)
+
+The rotating-reference trial ports the earlier mixed-storage quartic
+evaluator to Earth128. It keeps four coefficients in FP64 and the
+degree-four term in FP32, reducing storage per active lane from 56
+to 36 bytes. It evaluates adjacent epochs with fused multiply-add
+inside eight-second half intervals. The paired evaluator and its
+single-epoch witness fall back to separate evaluations at interval
+boundaries as needed.
+
+Job 29742467 replays archived Earth64 coefficient values expanded
+to the four actual Earth128 bank sizes using the archived Earth128
+model times. It compares sampled values with the original harmonic
+sum and alternates both evaluators on one physical core. Build
+29742473 and full pair 29742474 depend on the replay. The full pair
+uses the original FP64 degree-six Taylor evaluator as its control
+on the same 96 physical cores. It checks the actual Earth128
+reference banks with the existing 5 × 10⁻¹⁵ harmonic error limit
+and compares the coupled outputs and warm wall time.
+The maximum harmonic peak-relative error across the 16 replay banks
+was 1.15 × 10⁻¹⁵. The sum of the per-bank median times fell from
+44.16 to 24.53 s (1.80×), including coefficient regeneration.
+These timings cover the evaluator on one physical core.
+[Quartic component replay](/public/home/binzheng/runs/cubelfm-earth128-quartic-reference-cpFNid/result.json)
+[Quartic simulation pair](/public/home/binzheng/runs/cubelfm-earth128-96-quartic-reference-g32jk4/pair.sbatch)
+
+The tuned solver sends all HYDRO base states and oriented fluxes
+through a hash owner, which sends a second round of replies. In
+the earlier Earth128 replay 29734196, a direct route matched
+195,840,000 flux words and 16,515,072 base-state words on 192 ranks.
+The slowest-rank median for 200 exchanges fell from 0.531 to
+0.074 s for fluxes and from 0.532 to 0.075 s for base states.
+Those measurements compare blocking exchange implementations.
+
+Build 29742487 adapts that direct route to the 96-core solver's
+current overlap schedule. HYDRO receives each paired seam's two
+oriented fluxes and averages them in the original order. For base
+states, the matching neighbor replaces the locally packed value
+on paired seams, and other entries keep their local state. The
+direct route needs one MPI round per exchange with the same
+posting and finishing points as the current overlap path.
+
+Job 29742498 passed on the whole Earth128 mesh with a 12-rank
+decomposition. The first submission stopped while linking the
+fixture because it was missing the two exchange wrappers. The
+corrected fixture matched 179,786,880 flux words and 6,488,064
+base-state words. For 80 exchanges, the slowest-rank median fell
+from 0.244 to 0.098 s for fluxes and from 0.242 to 0.136 s for
+base states. The 96-rank replay 29742488 and full pair 29742489
+keep the 4 × 2 × 2 rank grid per panel. The replays compare both
+direct exchange outputs word for word with the current route and
+exercise a world collective while point-to-point requests are
+active. The full pair compares the two routes in the same executable
+with identical inputs and physical core IDs for 10–120 model seconds.
+[Earlier direct-route replay](/public/home/binzheng/runs/cubelfm-earth128-hydro-routes-M0ts0z/slurm-29734196.out)
+[12-rank overlap replay](/public/home/binzheng/runs/cubelfm-earth128-96-direct-hydro-bha1cr/fixture-small.log)
+[Direct-route simulation pair](/public/home/binzheng/runs/cubelfm-earth128-96-direct-hydro-bha1cr/pair.sbatch)
+
+Build 29742580 posts the global CFL minimum before reconstructing
+the current-state magnetic faces. Reconstruction reads the old
+state. The outer ghost writes, staggered exchange, wall updates,
+and predictor stay in their original order. The overlap checks the
+minimum bit for bit against the blocking reduction on sampled steps.
+Pair 29742606 uses the same executable, Earth128 inputs and 96 physical
+cores for both roles and requires exact numerical results.
+
+The pair records 28 timestamps per timestep and rank using the same
+node monotonic clock. The analysis weights the recorded intervals over
+10–120 model seconds and separates rank arrival spread from time
+after the last arrival for blocking collectives. The CFL span in
+the overlapped candidate includes the local reconstruction. It is
+an elapsed span and includes computation. The analyzer's indexing,
+warm-window weights, and rank aggregation passed a synthetic-clock
+check. Runtime timeline coverage will be checked by the queued pair.
+[CFL and timeline screen](/public/home/binzheng/runs/cubelfm-earth128-96-cfl-timeline-in0q76/pair.sbatch)
+
+Full pair 29742609 compares the original `cb1289fb` port and a
+combined candidate with the quartic rotating reference, one-hop
+HYDRO, overlapped CFL, and solar-wind monitor cache. Build 29742608
+uses the same shape bundles and libraries as the previous tuned
+solver. The pair checks the activated paths, records process and
+core-affinity receipts, and compares the full saved fields,
+checkpoint, and ionosphere records. Its primary timing is the
+same 10–120 model-second window on the same 96 physical cores.
+[Combined warm benchmark](/public/home/binzheng/runs/cubelfm-earth128-96-warm-combined-aytLO3/pair.sbatch)
+
+Job 29742705 uses the same two executables on six shared nodes with
+16 allocated physical cores and one complete panel per node. Both
+roles use Slurm PMIx and PSM2. The MPI preflight passed and
+recorded all 96 physical bindings. Each solver launch must match
+the preflight rank for rank and pass the input and output comparisons.
+This pair tests lower rank density and inter-node communication in
+a separate allocation from the one-node result.
+The captured primitive donor graph places 69.41 MB per exchange
+between nodes with one panel per node. A modeled six-node remapping
+of four-rank blocks reduced total remote payload to 67.42 MB, while
+raising the largest per-node payload from 11.57 to 12.07 MB. The
+benchmark uses the original one-panel-per-node layout.
+[Six-node pair](/public/home/binzheng/runs/cubelfm-earth128-96-warm-six-nodes-FqqpN8/pair.sbatch)
+[Six-node placement model](/public/home/binzheng/runs/cubelfm-earth128-96-warm-six-nodes-FqqpN8/rank-traffic-placement.json)
+
 The Sugon recipe supports the proven one-node layout via
 `--ranks 96 --startup-batches`. Recipe job 29738793 matched the
 staged launcher, endpoint verifier, plane packer, and dispatch source
